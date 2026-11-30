@@ -1,6 +1,7 @@
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $RelianWazuhFloor = '4.14.3'
+$RelianWazuhAuthdSince = '2026-11-23'
 function Format-RelianWazuhVersion {
     param([version]$Version)
     $build = $Version.Build
@@ -198,6 +199,32 @@ function Get-RelianWazuhKeysLength {
     }
     return [int64]0
 }
+function Test-RelianWazuhAuthdCurrent {
+    param(
+        $WriteTime,
+        [string]$Since
+    )
+    if ($WriteTime -isnot [datetime]) {
+        return $false
+    }
+    $sinceDate = [datetime]::MinValue
+    if (-not [datetime]::TryParseExact($Since, 'yyyy-MM-dd', [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$sinceDate)) {
+        return $false
+    }
+    return $WriteTime -ge $sinceDate.AddDays(1)
+}
+function Get-RelianWazuhAuthdWriteTime {
+    foreach ($root in @(${env:ProgramFiles(x86)}, $env:ProgramFiles)) {
+        if ([string]::IsNullOrWhiteSpace($root)) {
+            continue
+        }
+        $path = Join-Path $root 'ossec-agent\authd.pass'
+        if (Test-Path -LiteralPath $path) {
+            return (Get-Item -LiteralPath $path -Force).LastWriteTime
+        }
+    }
+    return $null
+}
 if ($env:RELIAN_DEPLOY_TEST -eq '1') {
     return
 }
@@ -211,6 +238,9 @@ try {
             $status = [string]$service.Status
         }
         $present = [bool](Test-RelianWazuhEnrolled -ServiceStatus $status -KeysLength (Get-RelianWazuhKeysLength))
+    }
+    if ($present) {
+        $present = [bool](Test-RelianWazuhAuthdCurrent -WriteTime (Get-RelianWazuhAuthdWriteTime) -Since $RelianWazuhAuthdSince)
     }
 } catch {
     $present = $false

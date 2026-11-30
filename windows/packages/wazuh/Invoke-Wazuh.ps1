@@ -721,20 +721,54 @@ $script:StartWazuhService = {
         Start-Service -Name 'WazuhSvc' -ErrorAction Stop
     }
 }
-$script:WriteAuthdPass = {
-    param($Value)
-    $path = Join-Path (Get-WazuhAgentDir) 'authd.pass'
-    if (-not (Test-Path -LiteralPath $path)) {
-        [System.IO.File]::WriteAllText($path, '')
-    }
+function New-WazuhAuthdAcl {
     $acl = [System.Security.AccessControl.FileSecurity]::new()
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
         $identity = [System.Security.Principal.SecurityIdentifier]::new($sid)
         $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($identity, 'FullControl', 'Allow'))
     }
-    Set-Acl -LiteralPath $path -AclObject $acl
-    [System.IO.File]::WriteAllText($path, [string]$Value, [System.Text.UTF8Encoding]::new($false))
+    return $acl
+}
+$script:LockAuthdPass = {
+    param([string]$Path)
+    Set-Acl -LiteralPath $Path -AclObject (New-WazuhAuthdAcl)
+}
+$script:NewLockedFile = {
+    param([string]$Path)
+    $mode = [System.IO.FileMode]::CreateNew
+    $rights = [System.Security.AccessControl.FileSystemRights]::Write
+    if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        return [System.IO.FileStream]::new($Path, $mode, $rights, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::None, (New-WazuhAuthdAcl))
+    }
+    return [System.IO.FileSystemAclExtensions]::Create([System.IO.FileInfo]::new($Path), $mode, $rights, [System.IO.FileShare]::None, 4096, [System.IO.FileOptions]::None, (New-WazuhAuthdAcl))
+}
+$script:WriteAuthdPass = {
+    param($Value)
+    $path = Join-Path (Get-WazuhAgentDir) 'authd.pass'
+    $temp = "$path." + [guid]::NewGuid().ToString('n') + '.tmp'
+    try {
+        $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes([string]$Value)
+        $stream = & $script:NewLockedFile -Path $temp
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+        } finally {
+            $stream.Dispose()
+        }
+        if (Test-Path -LiteralPath $path) {
+            & $script:LockAuthdPass -Path $path
+            [System.IO.File]::Replace($temp, $path, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($temp, $path)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $temp) {
+            Remove-Item -LiteralPath $temp -Force -ErrorAction SilentlyContinue
+        }
+    }
+    if (-not ([System.IO.File]::ReadAllText($path)).Equals([string]$Value, [System.StringComparison]::Ordinal)) {
+        throw 'authd.pass did not read back as written'
+    }
 }
 function Invoke-WazuhEnrollAction {
     param(
@@ -832,8 +866,13 @@ function Invoke-WazuhEnrollAction {
         return 1
     }
     try {
+        & $script:WriteAuthdPass -Value $settings.Secret
+    } catch {
+        Add-WazuhError -Message 'could not write authd.pass'
+        return 1
+    }
+    try {
         if ([int64](& $script:GetClientKeysLength) -le 0) {
-            & $script:WriteAuthdPass -Value $settings.Secret
             [void](& $script:StartWazuhService -Restart $true)
         } elseif ([string](& $script:GetWazuhServiceStatus) -ne 'Running') {
             [void](& $script:StartWazuhService -Restart $false)
