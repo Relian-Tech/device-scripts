@@ -1,0 +1,43 @@
+{
+  "version": "1.0.0",
+  "folders": [
+    {
+      "path": "C:\\Relian",
+      "why": "Installer logs and scratch files that SYSTEM writes and runs (Acrobat writes AcroProInstall.log here). Users may read, never write.",
+      "owner": "S-1-5-32-544",
+      "breakInheritance": true,
+      "removeExtraAces": true,
+      "hidden": false,
+      "aces": [
+        { "sid": "S-1-5-18", "rights": "FullControl" },
+        { "sid": "S-1-5-32-544", "rights": "FullControl" },
+        { "sid": "S-1-5-32-545", "rights": "ReadAndExecute", "addToExisting": false }
+      ]
+    },
+    {
+      "path": "C:\\ProgramData\\Relian",
+      "why": "Parent of every Relian package folder. ProgramData lets Users create folders, so a user could make one before SYSTEM does.",
+      "owner": "S-1-5-32-544",
+      "breakInheritance": true,
+      "removeExtraAces": true,
+      "hidden": false,
+      "aces": [
+        { "sid": "S-1-5-18", "rights": "FullControl" },
+        { "sid": "S-1-5-32-544", "rights": "FullControl" },
+        { "sid": "S-1-5-32-545", "rights": "ReadAndExecute", "addToExisting": false }
+      ]
+    },
+    {
+      "path": "C:\\ProgramData\\Relian\\Logs",
+      "why": "Logs of SYSTEM packages. They can name users and paths, so SYSTEM and Administrators only.",
+      "owner": "S-1-5-32-544",
+      "breakInheritance": true,
+      "removeExtraAces": true,
+      "hidden": false,
+      "aces": [
+        { "sid": "S-1-5-18", "rights": "FullControl" },
+        { "sid": "S-1-5-32-544", "rights": "FullControl" }
+      ]
+    }
+  ]
+}
