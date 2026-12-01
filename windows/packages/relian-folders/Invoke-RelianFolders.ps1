@@ -299,8 +299,9 @@ function Save-RfBackup {
     param([string]$Path, [string]$Sddl)
     $k = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').CreateSubKey("$RfMarkerKey\Backup")
     try {
-        if ($null -eq $k.GetValue($Path)) { $k.SetValue($Path, (Get-Date).ToUniversalTime().ToString('o') + '|' + $Sddl, 'String') }
-        if ($null -eq $k.GetValue($Path)) { throw "backup of $Path not saved" }
+        $name = "$Path @ " + (Get-Date).ToUniversalTime().ToString('yyyyMMddTHHmmssfffffffZ')
+        $k.SetValue($name, $Sddl, 'String')
+        if ([string]$k.GetValue($name) -cne $Sddl) { throw "backup of $Path not saved" }
     } finally { $k.Close() }
 }
 function Remove-RfMarker {
@@ -382,7 +383,15 @@ function Repair-RfChildPinned {
     param($Item)
     $p = [string]$Item.Path
     $i = Get-Item -LiteralPath $p -Force
-    if (($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($Item.Why -like 'hard link*')) {
+    $isLink = [bool]($i.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    if ($isLink -or ($Item.Why -like 'hard link*')) {
+        if ($isLink) { $was = 'removed link to ' + (@($i.Target) -join ';') } else {
+            Add-RfNative
+            $n = [RelianFolders.NativeDir]::LinkCount($p)
+            if ($n -le 1) { throw "$p is no longer a hard link; not removed" }
+            $was = "removed one name of a file with $n names"
+        }
+        Save-RfBackup $p $was
         if ($i.PSIsContainer) { [IO.Directory]::Delete($p, $false) } else { [IO.File]::Delete($p) }
         return
     }
