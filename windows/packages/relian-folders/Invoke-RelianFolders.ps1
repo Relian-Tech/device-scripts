@@ -108,15 +108,19 @@ function Read-RfSpec {
             try { [void](ConvertTo-RfRule $a) } catch { throw "spec: $p ace $($a.sid): $($_.Exception.Message)" }
         }
         $flag = { param($n) [bool]($f.PSObject.Properties[$n] -and $f.$n -eq $true) }
+        $desc = if ($f.PSObject.Properties['descendants']) { [string]$f.descendants } else { 'report' }
+        if (@('fix', 'report') -cnotcontains $desc) { throw "spec: $p descendants must be fix or report" }
         $folders.Add([pscustomobject]@{
             path = $p; owner = [string]$f.owner; aces = @($f.aces)
             breakInheritance = (& $flag 'breakInheritance'); removeExtraAces = (& $flag 'removeExtraAces'); hidden = (& $flag 'hidden')
+            descendants = $desc
         })
     }
     [pscustomobject]@{ version = [string]$raw.version; folders = @($folders) }
 }
 $RfMarkerKey = 'SOFTWARE\Relian\Folders'
 $RfTrusted = @('S-1-5-18', 'S-1-5-32-544', 'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464')
+$RfScanLimit = 10000
 $RfWriteMask = [int64]0xD0156
 function Get-RfState {
     param([string]$Path)
@@ -135,6 +139,7 @@ function Get-RfState {
         Owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
         Protected = $acl.AreAccessRulesProtected
         Hidden = [bool]($item.Attributes -band [IO.FileAttributes]::Hidden)
+        Sddl = $acl.Sddl
         Rules = @(foreach ($r in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
             [pscustomobject]@{ Sid = $r.IdentityReference.Value; Type = [string]$r.AccessControlType; Rights = [int64][int]$r.FileSystemRights
                 Inherit = [int]$r.InheritanceFlags; Propagate = [int]$r.PropagationFlags; Inherited = $r.IsInherited }
@@ -190,11 +195,20 @@ namespace RelianFolders {
 
         // 0 = done; -1 = a reparse point or not a directory (nothing set); otherwise a Win32 error.
         public static int SetDirectorySecurity(string path, byte[] owner, byte[] dacl, bool protect) {
+            return SetObjectSecurity(path, owner, dacl, protect, true);
+        }
+
+        // As SetDirectorySecurity, for a file or a folder: -1 = a reparse point (or not a directory when one is required).
+        public static int SetObjectSecurity(string path, byte[] owner, byte[] dacl, bool protect, bool directory) {
             // READ_CONTROL | WRITE_DAC | WRITE_OWNER | FILE_READ_ATTRIBUTES; share read and write; OPEN_EXISTING.
             using (SafeFileHandle h = CreateFileW(path, 0xE0080, 3, IntPtr.Zero, 3, Flags, IntPtr.Zero)) {
                 if (h.IsInvalid) return Marshal.GetLastWin32Error();
-                int plain = Plain(h);
+                int plain = Plain(h, directory);
                 if (plain != 0) return plain;
+                // A file with another name (hard link) shares its security descriptor with that name: never set it.
+                Info i;
+                if (!GetFileInformationByHandle(h, out i)) return Marshal.GetLastWin32Error();
+                if ((i.Attributes & 0x10) == 0 && i.Links > 1) return -3;
                 // OWNER | DACL | PROTECTED_DACL or UNPROTECTED_DACL; SE_FILE_OBJECT.
                 return (int)SetSecurityInfo(h, 1, 1u | 4u | (protect ? 0x80000000u : 0x20000000u), owner, null, dacl, null);
             }
@@ -203,7 +217,20 @@ namespace RelianFolders {
         public static int IsPlainDirectory(string path) {
             using (SafeFileHandle h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, Flags, IntPtr.Zero)) {
                 if (h.IsInvalid) return Marshal.GetLastWin32Error();
-                return Plain(h);
+                return Plain(h, true);
+            }
+        }
+
+        public static int HandleIsPlainDirectory(SafeFileHandle h) {
+            return Plain(h, true);
+        }
+
+        // Number of names (hard links) of the file at path, link itself not followed; -1 when it cannot be read.
+        public static int LinkCount(string path) {
+            using (SafeFileHandle h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, Flags, IntPtr.Zero)) {
+                Info i;
+                if (h.IsInvalid || !GetFileInformationByHandle(h, out i)) return -1;
+                return (int)i.Links;
             }
         }
 
@@ -228,10 +255,10 @@ namespace RelianFolders {
             }
         }
 
-        static int Plain(SafeFileHandle h) {
+        static int Plain(SafeFileHandle h, bool directory) {
             Info i;
             if (!GetFileInformationByHandle(h, out i)) return Marshal.GetLastWin32Error();
-            return ((i.Attributes & 0x400) != 0 || (i.Attributes & 0x10) == 0) ? -1 : 0;
+            return ((i.Attributes & 0x400) != 0 || (directory && (i.Attributes & 0x10) == 0)) ? -1 : 0;
         }
     }
 }
@@ -249,6 +276,7 @@ function Lock-RfPath {
             $h = [RelianFolders.NativeDir]::CreateFileW($p, 0x81, 3, [IntPtr]::Zero, 3, 0x02200000, [IntPtr]::Zero)
             if ($h.IsInvalid) { throw "$p is in use or cannot be pinned (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error())); not changed" }
             $handles.Add($h)
+            if ([RelianFolders.NativeDir]::HandleIsPlainDirectory($h) -ne 0) { throw "$p is a link or not a folder; not changed" }
             $pinned = ($p -eq $Path)
         }
     } catch {
@@ -266,6 +294,14 @@ function Set-RfMarker {
     param([string]$Version)
     $k = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').CreateSubKey($RfMarkerKey)
     try { $k.SetValue('Version', $Version, 'String') } finally { $k.Close() }
+}
+function Save-RfBackup {
+    param([string]$Path, [string]$Sddl)
+    $k = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').CreateSubKey("$RfMarkerKey\Backup")
+    try {
+        if ($null -eq $k.GetValue($Path)) { $k.SetValue($Path, (Get-Date).ToUniversalTime().ToString('o') + '|' + $Sddl, 'String') }
+        if ($null -eq $k.GetValue($Path)) { throw "backup of $Path not saved" }
+    } finally { $k.Close() }
 }
 function Remove-RfMarker {
     $k = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', 'Registry64').OpenSubKey($RfMarkerKey, $true)
@@ -300,33 +336,81 @@ function Add-RfLogLine {
 function Get-RfChildFindings {
     param($Folder)
     foreach ($a in @($Folder.aces)) { if ($RfTrusted -notcontains $a.sid -and ((ConvertTo-RfRule $a).Rights -band $RfWriteMask)) { return @() } }
-    $out = [Collections.Generic.List[string]]::new(); $seen = 0
+    Add-RfNative
+    $out = [Collections.Generic.List[object]]::new(); $seen = 0; $gaps = 0
     $queue = [Collections.Generic.Queue[string]]::new(); $queue.Enqueue($Folder.path)
-    while ($queue.Count -and $seen -lt 2000) {
-        try { $entries = @([IO.Directory]::GetFileSystemEntries($queue.Dequeue())) } catch { continue }
+    while ($queue.Count) {
+        $dir = $queue.Dequeue()
+        try { $entries = @([IO.Directory]::GetFileSystemEntries($dir)) } catch { $gaps++; continue }
         foreach ($e in $entries) {
-            if (++$seen -gt 2000) { $out.Add('stopped after 2000 items'); break }
+            if (++$seen -gt $RfScanLimit) { break }
             try {
                 $i = Get-Item -LiteralPath $e -Force
+                if ($i.Attributes -band [IO.FileAttributes]::ReparsePoint) { $out.Add([pscustomobject]@{ Path = $e; Why = 'link'; Fixable = $true; Blocking = $true }); continue }
+                if (-not $i.PSIsContainer) {
+                    $n = [RelianFolders.NativeDir]::LinkCount($e)
+                    if ($n -lt 0) { $gaps++; continue }
+                    if ($n -gt 1) { $out.Add([pscustomobject]@{ Path = $e; Why = "hard link ($n names)"; Fixable = $true; Blocking = $true }); continue }
+                }
                 $acl = Get-Acl -LiteralPath $e
                 $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
-                $why = if ($RfTrusted -notcontains $owner) { "owner $owner" } else {
-                    @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object {
-                        $_.AccessControlType -eq 'Allow' -and $RfTrusted -notcontains $_.IdentityReference.Value -and ([int64][int]$_.FileSystemRights -band $RfWriteMask)
-                    } | ForEach-Object { "$($_.IdentityReference.Value) can write" }) -join ', ' }
-                if ($why -and $out.Count -lt 10) { $out.Add("$e $why") }
-                if ($i.PSIsContainer -and -not ($i.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $queue.Enqueue($e) }
-            } catch { }
+                $why = @()
+                if ($RfTrusted -notcontains $owner) { $why += "owner $owner" }
+                $why += @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object {
+                    $_.AccessControlType -eq 'Allow' -and $RfTrusted -notcontains $_.IdentityReference.Value -and ([int64][int]$_.FileSystemRights -band $RfWriteMask)
+                } | ForEach-Object { "$($_.IdentityReference.Value) can write" })
+                if ($why.Count) { $out.Add([pscustomobject]@{ Path = $e; Why = ($why -join ', '); Fixable = $true; Blocking = $true }) }
+                if ($i.PSIsContainer) { $queue.Enqueue($e) }
+            } catch { $gaps++ }
+        }
+        if ($seen -gt $RfScanLimit) { break }
+    }
+    if ($seen -gt $RfScanLimit) { $out.Add([pscustomobject]@{ Path = $Folder.path; Why = "not fully checked: stopped after $RfScanLimit items"; Fixable = $false; Blocking = $true }) }
+    if ($gaps) { $out.Add([pscustomobject]@{ Path = $Folder.path; Why = "not fully checked: $gaps items could not be read"; Fixable = $false; Blocking = $true }) }
+    return @($out)
+}
+function Repair-RfChild {
+    param($Item)
+    $p = [string]$Item.Path
+    $lock = Lock-RfPath (Split-Path -Parent $p)
+    try {
+        if (-not $lock.Pinned) { throw "the folder of $p could not be pinned" }
+        Repair-RfChildPinned $Item
+    } finally { Unlock-RfPath $lock }
+}
+function Repair-RfChildPinned {
+    param($Item)
+    $p = [string]$Item.Path
+    $i = Get-Item -LiteralPath $p -Force
+    if (($i.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($Item.Why -like 'hard link*')) {
+        if ($i.PSIsContainer) { [IO.Directory]::Delete($p, $false) } else { [IO.File]::Delete($p) }
+        return
+    }
+    $acl = Get-Acl -LiteralPath $p
+    Save-RfBackup $p $acl.Sddl
+    if ($RfTrusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544') }
+    foreach ($r in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
+        if ($r.AccessControlType -eq 'Allow' -and $RfTrusted -notcontains $r.IdentityReference.Value -and ([int64][int]$r.FileSystemRights -band $RfWriteMask)) {
+            [void]$acl.RemoveAccessRuleSpecific($r)
         }
     }
-    return @($out)
+    $sd = New-Object Security.AccessControl.RawSecurityDescriptor($acl.GetSecurityDescriptorBinaryForm(), 0)
+    $owner = New-Object byte[] $sd.Owner.BinaryLength; $sd.Owner.GetBinaryForm($owner, 0)
+    $dacl = New-Object byte[] $sd.DiscretionaryAcl.BinaryLength; $sd.DiscretionaryAcl.GetBinaryForm($dacl, 0)
+    Add-RfNative
+    $rc = [RelianFolders.NativeDir]::SetObjectSecurity($p, $owner, $dacl, $acl.AreAccessRulesProtected, $false)
+    if ($rc -eq -1) { throw "$p became a link; not repaired" }
+    if ($rc -eq -3) { throw "$p became a hard link; not repaired" }
+    if ($rc -ne 0) { throw "repairing $p failed ($rc)" }
 }
 function Invoke-RfRun {
     param($Spec, [string]$Mode)
     $name = 'Relian Managed - Folders'
     if ($Mode -eq 'Uninstall') {
         Remove-RfMarker
-        return [pscustomobject]@{ Code = 0; Output = (ConvertTo-Json -Compress @{ package = $name; version = $Spec.version; mode = $Mode; status = 'marker removed; folders kept' }) }
+        $left = [string](Get-RfMarker)
+        $st = if ($left) { "marker still $left" } else { 'marker removed; folders kept' }
+        return [pscustomobject]@{ Code = $(if ($left) { 1 } else { 0 }); Output = (ConvertTo-Json -Compress @{ package = $name; version = $Spec.version; mode = $Mode; status = $st }) }
     }
     $rows = [Collections.Generic.List[object]]::new(); $ok = $true; $changed = $false; $failed = @(); $locked = $false; $lock = $null
     foreach ($f in @($Spec.folders)) {
@@ -341,13 +425,28 @@ function Invoke-RfRun {
             if ($problems.Count -and $Mode -eq 'Apply' -and -not ($state.Exists -and ($state.IsLink -or -not $state.IsDirectory))) {
                 $plan = Get-RfPlan $f $state
                 $plan | Add-Member -NotePropertyName Hidden -NotePropertyValue $f.hidden
+                if ($state.Exists) { Save-RfBackup $f.path $state.Sddl }
                 Set-RfFolder $f.path $plan (-not $state.Exists)
                 $changed = $true; $row.fixed = $problems; $row.skipped = @($plan.Skipped)
                 $state = Get-RfState $f.path
                 $problems = @(Test-RfCompliance $f $state)
             }
+            if ($state.Exists -and -not $state.IsLink -and $state.IsDirectory -and ($Mode -ne 'Detect' -or $f.descendants -eq 'fix')) {
+                $items = @(Get-RfChildFindings $f)
+                if ($f.descendants -eq 'fix') {
+                    if ($Mode -eq 'Apply' -and @($items | Where-Object Fixable).Count) {
+                        foreach ($it in @($items | Where-Object Fixable)) {
+                            try { Repair-RfChild $it; $row.fixed += "$($it.Path) $($it.Why)" } catch { $row.fixed += "$($it.Path) not repaired: $($_.Exception.Message)" }
+                        }
+                        $changed = $true
+                        $items = @(Get-RfChildFindings $f)
+                    }
+                    $unsafe = @($items | Where-Object Blocking).Count
+                    if ($unsafe) { $problems += "unsafe contents: $unsafe" }
+                }
+                $row.findings = @($items | Select-Object -First 10 | ForEach-Object { "$($_.Path) $($_.Why)" })
+            }
             $row.problems = $problems
-            if ($Mode -ne 'Detect' -and $state.Exists -and -not $state.IsLink -and $state.IsDirectory) { $row.findings = @(Get-RfChildFindings $f) }
         } catch {
             $row.error = $_.Exception.Message; $problems = @('error')
         } finally {
@@ -361,7 +460,7 @@ function Invoke-RfRun {
         if ($ok -and $marker -eq $Spec.version) { return [pscustomobject]@{ Code = 0; Output = "$name $($Spec.version)" } }
         return [pscustomobject]@{ Code = 1; Output = @() }
     }
-    if ($Mode -eq 'Apply' -and $ok -and $marker -ne $Spec.version) { Set-RfMarker $Spec.version; $marker = $Spec.version; $changed = $true }
+    if ($Mode -eq 'Apply' -and $ok -and $marker -ne $Spec.version) { Set-RfMarker $Spec.version; $marker = [string](Get-RfMarker); $changed = $true }
     $good = $ok -and $marker -eq $Spec.version
     $status = if ($good -and $changed) { 'fixed' } elseif ($good) { 'compliant' } elseif ($Mode -eq 'Apply') { 'failed' } else { 'drift' }
     $line = ConvertTo-Json -Compress -Depth 5 ([ordered]@{ package = $name; version = $Spec.version; mode = $Mode; status = $status; marker = $marker; folders = @($rows) })

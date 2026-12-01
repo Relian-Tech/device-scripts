@@ -1,5 +1,5 @@
 {
-  "version": "1.0.0",
+  "version": "1.1.0",
   "folders": [
     {
       "path": "C:\\Relian",
@@ -8,6 +8,7 @@
       "breakInheritance": true,
       "removeExtraAces": true,
       "hidden": false,
+      "descendants": "fix",
       "aces": [
         { "sid": "S-1-5-18", "rights": "FullControl" },
         { "sid": "S-1-5-32-544", "rights": "FullControl" },
@@ -21,6 +22,7 @@
       "breakInheritance": true,
       "removeExtraAces": true,
       "hidden": false,
+      "descendants": "report",
       "aces": [
         { "sid": "S-1-5-18", "rights": "FullControl" },
         { "sid": "S-1-5-32-544", "rights": "FullControl" },
@@ -34,6 +36,7 @@
       "breakInheritance": true,
       "removeExtraAces": true,
       "hidden": false,
+      "descendants": "fix",
       "aces": [
         { "sid": "S-1-5-18", "rights": "FullControl" },
         { "sid": "S-1-5-32-544", "rights": "FullControl" }
