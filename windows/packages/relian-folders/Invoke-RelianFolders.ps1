@@ -337,6 +337,7 @@ function Add-RfLogLine {
 function Get-RfChildFindings {
     param($Folder)
     foreach ($a in @($Folder.aces)) { if ($RfTrusted -notcontains $a.sid -and ((ConvertTo-RfRule $a).Rights -band $RfWriteMask)) { return @() } }
+    $mask = if (@($Folder.aces | Where-Object { $RfTrusted -notcontains $_.sid }).Count) { $RfWriteMask } else { [int64]0x1F01FF }
     Add-RfNative
     $out = [Collections.Generic.List[object]]::new(); $seen = 0; $gaps = 0
     $queue = [Collections.Generic.Queue[string]]::new(); $queue.Enqueue($Folder.path)
@@ -357,10 +358,11 @@ function Get-RfChildFindings {
                 $owner = $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value
                 $why = @()
                 if ($RfTrusted -notcontains $owner) { $why += "owner $owner" }
+                if ($null -eq (New-Object Security.AccessControl.RawSecurityDescriptor($acl.GetSecurityDescriptorBinaryForm(), 0)).DiscretionaryAcl) { $why += 'null DACL (everyone full control)' }
                 $why += @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | Where-Object {
-                    $_.AccessControlType -eq 'Allow' -and $RfTrusted -notcontains $_.IdentityReference.Value -and ([int64][int]$_.FileSystemRights -band $RfWriteMask)
-                } | ForEach-Object { "$($_.IdentityReference.Value) can write" })
-                if ($why.Count) { $out.Add([pscustomobject]@{ Path = $e; Why = ($why -join ', '); Fixable = $true; Blocking = $true }) }
+                    $_.AccessControlType -eq 'Allow' -and $RfTrusted -notcontains $_.IdentityReference.Value -and ([int64][int]$_.FileSystemRights -band $mask)
+                } | ForEach-Object { "$($_.IdentityReference.Value) has $([int64][int]$_.FileSystemRights)" })
+                if ($why.Count) { $out.Add([pscustomobject]@{ Path = $e; Why = ($why -join ', '); Fixable = $true; Blocking = $true; Mask = $mask; Aces = @($Folder.aces) }) }
                 if ($i.PSIsContainer) { $queue.Enqueue($e) }
             } catch { $gaps++ }
         }
@@ -398,16 +400,32 @@ function Repair-RfChildPinned {
     $acl = Get-Acl -LiteralPath $p
     Save-RfBackup $p $acl.Sddl
     if ($RfTrusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { $acl.SetOwner([Security.Principal.SecurityIdentifier]'S-1-5-32-544') }
+    $mask = if ($Item.PSObject.Properties['Mask']) { [int64]$Item.Mask } else { $RfWriteMask }
+    $wasNull = $null -eq (New-Object Security.AccessControl.RawSecurityDescriptor($acl.GetSecurityDescriptorBinaryForm(), 0)).DiscretionaryAcl
     foreach ($r in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
-        if ($r.AccessControlType -eq 'Allow' -and $RfTrusted -notcontains $r.IdentityReference.Value -and ([int64][int]$r.FileSystemRights -band $RfWriteMask)) {
+        if ($r.AccessControlType -eq 'Allow' -and $RfTrusted -notcontains $r.IdentityReference.Value -and ([int64][int]$r.FileSystemRights -band $mask)) {
             [void]$acl.RemoveAccessRuleSpecific($r)
         }
     }
     $sd = New-Object Security.AccessControl.RawSecurityDescriptor($acl.GetSecurityDescriptorBinaryForm(), 0)
     $owner = New-Object byte[] $sd.Owner.BinaryLength; $sd.Owner.GetBinaryForm($owner, 0)
-    $dacl = New-Object byte[] $sd.DiscretionaryAcl.BinaryLength; $sd.DiscretionaryAcl.GetBinaryForm($dacl, 0)
+    $protect = $acl.AreAccessRulesProtected
+    if ($wasNull) {
+        $fresh = New-Object Security.AccessControl.DirectorySecurity
+        foreach ($a in @($Item.Aces)) {
+            $w = ConvertTo-RfRule $a
+            $inh = if ($i.PSIsContainer) { $w.Inherit } else { 0 }
+            if (-not $i.PSIsContainer -and ($w.Propagate -band 2)) { continue }
+            $fresh.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule([Security.Principal.SecurityIdentifier]$w.Sid,
+                [Security.AccessControl.FileSystemRights][int]$w.Rights, [Security.AccessControl.InheritanceFlags]$inh, [Security.AccessControl.PropagationFlags]$(if ($i.PSIsContainer) { $w.Propagate } else { 0 }), 'Allow')))
+        }
+        $fsd = New-Object Security.AccessControl.RawSecurityDescriptor($fresh.GetSecurityDescriptorBinaryForm(), 0)
+        $dacl = New-Object byte[] $fsd.DiscretionaryAcl.BinaryLength; $fsd.DiscretionaryAcl.GetBinaryForm($dacl, 0); $protect = $true
+    } else {
+        $dacl = New-Object byte[] $sd.DiscretionaryAcl.BinaryLength; $sd.DiscretionaryAcl.GetBinaryForm($dacl, 0)
+    }
     Add-RfNative
-    $rc = [RelianFolders.NativeDir]::SetObjectSecurity($p, $owner, $dacl, $acl.AreAccessRulesProtected, $false)
+    $rc = [RelianFolders.NativeDir]::SetObjectSecurity($p, $owner, $dacl, $protect, $false)
     if ($rc -eq -1) { throw "$p became a link; not repaired" }
     if ($rc -eq -3) { throw "$p became a hard link; not repaired" }
     if ($rc -ne 0) { throw "repairing $p failed ($rc)" }
