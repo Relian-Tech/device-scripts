@@ -335,7 +335,7 @@ function Add-RfLogLine {
     [RelianFolders.NativeDir]::AppendFile($Path, [Text.Encoding]::UTF8.GetBytes($Line + [Environment]::NewLine))
 }
 function Get-RfChildFindings {
-    param($Folder)
+    param($Folder, [string[]]$Skip = @())
     foreach ($a in @($Folder.aces)) { if ($RfTrusted -notcontains $a.sid -and ((ConvertTo-RfRule $a).Rights -band $RfWriteMask)) { return @() } }
     $mask = if (@($Folder.aces | Where-Object { $RfTrusted -notcontains $_.sid }).Count) { $RfWriteMask } else { [int64]0x1F01FF }
     Add-RfNative
@@ -345,6 +345,7 @@ function Get-RfChildFindings {
         $dir = $queue.Dequeue()
         try { $entries = @([IO.Directory]::GetFileSystemEntries($dir)) } catch { $gaps++; continue }
         foreach ($e in $entries) {
+            if ($Skip -contains $e) { continue }
             if (++$seen -gt $RfScanLimit) { break }
             try {
                 $i = Get-Item -LiteralPath $e -Force
@@ -363,7 +364,7 @@ function Get-RfChildFindings {
                     $_.AccessControlType -eq 'Allow' -and $RfTrusted -notcontains $_.IdentityReference.Value -and ([int64][int]$_.FileSystemRights -band $mask)
                 } | ForEach-Object { "$($_.IdentityReference.Value) has $([int64][int]$_.FileSystemRights)" })
                 if ($why.Count) { $out.Add([pscustomobject]@{ Path = $e; Why = ($why -join ', '); Fixable = $true; Blocking = $true; Mask = $mask; Aces = @($Folder.aces) }) }
-                if ($i.PSIsContainer) { $queue.Enqueue($e) }
+                if ($i.PSIsContainer -and $Skip -notcontains $e) { $queue.Enqueue($e) }
             } catch { $gaps++ }
         }
         if ($seen -gt $RfScanLimit) { break }
@@ -439,6 +440,7 @@ function Invoke-RfRun {
         $st = if ($left) { "marker still $left" } else { 'marker removed; folders kept' }
         return [pscustomobject]@{ Code = $(if ($left) { 1 } else { 0 }); Output = (ConvertTo-Json -Compress @{ package = $name; version = $Spec.version; mode = $Mode; status = $st }) }
     }
+    $listed = @($Spec.folders | ForEach-Object { [string]$_.path })
     $rows = [Collections.Generic.List[object]]::new(); $ok = $true; $changed = $false; $failed = @(); $locked = $false; $lock = $null
     foreach ($f in @($Spec.folders)) {
         $row = [ordered]@{ path = $f.path; problems = @(); fixed = @(); skipped = @(); findings = @(); error = $null }
@@ -459,14 +461,14 @@ function Invoke-RfRun {
                 $problems = @(Test-RfCompliance $f $state)
             }
             if ($state.Exists -and -not $state.IsLink -and $state.IsDirectory -and ($Mode -ne 'Detect' -or $f.descendants -eq 'fix')) {
-                $items = @(Get-RfChildFindings $f)
+                $items = @(Get-RfChildFindings $f $listed)
                 if ($f.descendants -eq 'fix') {
                     if ($Mode -eq 'Apply' -and @($items | Where-Object Fixable).Count) {
                         foreach ($it in @($items | Where-Object Fixable)) {
                             try { Repair-RfChild $it; $row.fixed += "$($it.Path) $($it.Why)" } catch { $row.fixed += "$($it.Path) not repaired: $($_.Exception.Message)" }
                         }
                         $changed = $true
-                        $items = @(Get-RfChildFindings $f)
+                        $items = @(Get-RfChildFindings $f $listed)
                     }
                     $unsafe = @($items | Where-Object Blocking).Count
                     if ($unsafe) { $problems += "unsafe contents: $unsafe" }

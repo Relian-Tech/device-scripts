@@ -1,5 +1,5 @@
 {
-  "version": "1.1.2",
+  "version": "1.2.0",
   "folders": [
     {
       "path": "C:\\Relian",
@@ -40,6 +40,23 @@
       "aces": [
         { "sid": "S-1-5-18", "rights": "FullControl" },
         { "sid": "S-1-5-32-544", "rights": "FullControl" }
+      ]
+    },
+    {
+      "path": "C:\\ProgramData\\Relian\\PSTranscripts",
+      "why": "CIS L2 PowerShell transcription output. A write-only drop box: signed-in users create the day folder (yyyyMMdd) and their own transcript file, but cannot list, read, delete or re-ACL anything there; SYSTEM and Administrators read all.",
+      "owner": "S-1-5-32-544",
+      "breakInheritance": true,
+      "removeExtraAces": true,
+      "hidden": false,
+      "descendants": "report",
+      "aces": [
+        { "sid": "S-1-5-18", "rights": "FullControl" },
+        { "sid": "S-1-5-32-544", "rights": "FullControl" },
+        { "sid": "S-1-5-11", "rights": "Traverse, ReadAttributes, CreateDirectories", "inheritance": "None" },
+        { "sid": "S-1-5-11", "rights": "Traverse, ReadAttributes, CreateFiles", "inheritance": "ContainerInherit", "propagation": "InheritOnly" },
+        { "sid": "S-1-3-0", "rights": "WriteData, AppendData, WriteExtendedAttributes, ReadAttributes, WriteAttributes, ReadPermissions", "inheritance": "ObjectInherit", "propagation": "InheritOnly" },
+        { "sid": "S-1-3-4", "rights": "ReadAttributes", "propagation": "InheritOnly" }
       ]
     }
   ]
