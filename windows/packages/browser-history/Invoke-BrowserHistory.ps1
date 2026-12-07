@@ -27,6 +27,10 @@ $script:BhMaxCopyBytes = 512MB
 $script:BhSqlMaxLength = 16MB
 $script:BhRunSeconds = 150
 $script:BhRunClock = $null
+$script:BhNewClock = { [Diagnostics.Stopwatch]::StartNew() }
+$script:BhSetAside = [Collections.Generic.List[string]]::new()
+$script:BhDiscoverySeconds = 75
+$script:BhMaxTimeouts = 3
 $script:BhCopyLeft = $script:BhMaxCopyBytes
 $script:BhRunBytes = 4MB
 $script:BhDirSddl = 'O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
@@ -72,7 +76,7 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     $script:BhDirPath = { param($Path) [RelianBhWin]::DirFinalPath($Path) }
 } else {
     $script:BhHandlePath = { param($Stream) (Get-Item -LiteralPath "/proc/self/fd/$($Stream.SafeFileHandle.DangerousGetHandle().ToInt32())").LinkTarget }
-    $script:BhDirPath = { param($Path) [string](& realpath -- $Path) }
+    $script:BhDirPath = { param($Path) $r = [string](& realpath -- $Path); if ($LASTEXITCODE -ne 0) { throw "realpath failed for $Path ($LASTEXITCODE)" }; $r }
 }
 $script:BhUnregisterTask = {
     if (Get-ScheduledTask -TaskPath $script:BhTaskPath -TaskName $script:BhTaskName -ErrorAction SilentlyContinue) {
@@ -86,6 +90,8 @@ using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text;
+// The run's time budget ran out: a signal of its own, so nothing is classified by message text.
+public class RelianBhBudgetException : Exception { public RelianBhBudgetException(string message) : base(message) {} }
 public static class RelianBhSqlite {
     const string L = "__LIB__";
     [DllImport(L, CallingConvention = CallingConvention.Winapi)] static extern int sqlite3_open_v2(byte[] name, out IntPtr db, int flags, IntPtr vfs);
@@ -152,6 +158,7 @@ public static class RelianBhSqlite {
             while (true) {
                 int rc = sqlite3_step(st);
                 if (rc == 101) { return rows; }
+                if (rc == 9) { throw new RelianBhBudgetException("sqlite step: interrupted at the run's deadline"); }  // SQLITE_INTERRUPT, from the progress handler
                 if (rc != 100) { throw new Exception("sqlite step: " + Err(db)); }
                 int c = sqlite3_column_count(st);
                 object[] row = new object[c];
@@ -202,6 +209,7 @@ function Get-BhUntrusted([string]$Path, [long]$Mask) {
     $owner = [regex]::Match($sddl, '^O:([^:]+?)(?=[GDS]:|$)').Groups[1].Value
     if ($script:BhTrusted -notcontains $owner) { return "$Path is owned by '$owner'" }
     $dacl = [regex]::Match($sddl, 'D:[^(]*(\(.*?\))*(?=S:|$)').Value
+    if (-not $dacl -or $dacl -match '^D:[A-Z]*NO_ACCESS_CONTROL') { return "$Path has no access list (everyone has full access)" }
     foreach ($m in [regex]::Matches($dacl, '\((A|OA);([^;]*);([^;]*);[^;]*;[^;]*;([^;)]+)')) {
         if (($m.Groups[2].Value -match 'IO' -and -not ($Mask -band 0x1)) -or $script:BhTrusted -contains $m.Groups[4].Value) { continue }
         $rights = $m.Groups[3].Value
@@ -220,13 +228,28 @@ function Get-BhUntrustedChild([string]$Dir) {
         if ($why) { return $why }
     }
 }
+function Get-BhUntrustedAncestor([string]$Dir) {
+    $parent = Split-Path $Dir
+    foreach ($a in $parent, (Split-Path $parent)) {
+        if (-not $a -or -not (Test-Path -LiteralPath $a)) { continue }
+        $why = Get-BhUntrusted $a $script:BhReplaceMask
+        if ($why) { return $why }
+    }
+}
 function Lock-BhRoot([string]$Dir) {
     $parent = Split-Path $Dir
     if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
-    $why = Get-BhUntrusted $parent $script:BhReplaceMask
+    $why = Get-BhUntrustedAncestor $Dir
     if ($why) { throw "Refusing $($Dir): $why" }
-    if ((Test-Path -LiteralPath $Dir) -and ((Get-BhUntrusted $Dir $script:BhPrivateMask) -or (Get-BhUntrustedChild $Dir))) {
-        [IO.Directory]::Move($Dir, "$Dir.old-$((Get-Date).ToString('yyyyMMddHHmmss'))-$([Guid]::NewGuid().ToString('N').Substring(0, 8))")
+    $why = $null
+    if (Test-Path -LiteralPath $Dir) {
+        $why = Get-BhUntrusted $Dir $script:BhPrivateMask
+        if (-not $why) { $why = Get-BhUntrustedChild $Dir }
+    }
+    if ($why) {
+        $old = "$Dir.old-$((Get-Date).ToString('yyyyMMddHHmmss'))-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
+        [IO.Directory]::Move($Dir, $old)
+        $script:BhSetAside.Add("set aside $Dir as $($old) ($why); an administrator should inspect it and delete it by hand")
     }
     if (-not (Test-Path -LiteralPath $Dir)) { & $script:BhNewLockedDir $Dir $script:BhDirSddl }
     $why = Get-BhUntrusted $Dir $script:BhPrivateMask
@@ -274,36 +297,57 @@ function Get-BhDb($Dir, [string]$Name, [string]$UserDir) {
     }
     $db
 }
-function Get-BhProfiles([string]$UsersRoot, $Errors) {
+function Get-BhProfiles([string]$UsersRoot, $Errors, [string]$Start = '') {
     $sep = [IO.Path]::DirectorySeparatorChar
     if (-not (Test-Path -LiteralPath $UsersRoot -PathType Container)) { throw "users folder $UsersRoot not found" }
-    foreach ($u in @(Get-ChildItem -LiteralPath $UsersRoot -Directory -Force)) {
-        if (Test-BhOutOfTime) { $script:BhDiscoveryCut = $true; return }
+    $startUser = $Start.Split('|')[0]
+    $all = @(Get-ChildItem -LiteralPath $UsersRoot -Directory -Force | Sort-Object Name)
+    $first = 0
+    for ($i = 0; $i -lt $all.Count; $i++) { if ($all[$i].Name -eq $startUser) { $first = $i } }
+    if ($all.Count) { $all = @($all[$first..($all.Count - 1)]) + @(if ($first) { $all[0..($first - 1)] }) }
+    $cut = { param($Position) $script:BhDiscoveryCut = $true; $script:BhDiscoveryNext = $Position }
+    foreach ($u in $all) {
+        if (Test-BhOutOfTime $script:BhDiscoverySeconds) { & $cut $u.Name; return }
         if (Test-BhLink $u) { continue }
+        $resumeAt = if ($u.Name -eq $startUser -and $Start.Contains('|')) { $Start } else { '' }
         try {
             $real = [string](& $script:BhDirPath $u.FullName)
-            foreach ($browser in $script:BhChromium.Keys) {
-                if (Test-BhOutOfTime) { $script:BhDiscoveryCut = $true; return }
-                $base = Join-Path $u.FullName ($script:BhChromium[$browser].Replace('\', $sep))
-                if (-not (Test-Path -LiteralPath $base -PathType Container)) { continue }
-                $dirs = @(Get-Item -LiteralPath $base -Force) + @(Get-ChildItem -LiteralPath $base -Directory -Force | Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' })
-                foreach ($d in $dirs) {
-                    $db = Get-BhDb $d 'History' $u.FullName
-                    if ($db) { [pscustomobject]@{ Browser = $browser; Kind = 'chromium'; User = $u.Name; Profile = $d.Name; Db = $db; UserDir = $u.FullName; RealUserDir = $real } }
+            foreach ($browser in @($script:BhChromium.Keys) + 'firefox') {
+                $bpos = "$($u.Name)|$browser|"
+                if ($resumeAt -and -not $resumeAt.StartsWith($bpos)) { continue }
+                $skipTo = if ($resumeAt -and $resumeAt -ne $bpos) { $resumeAt } else { '' }
+                $resumeAt = ''
+                if (Test-BhOutOfTime $script:BhDiscoverySeconds) { & $cut $bpos; return }
+                if ($browser -eq 'firefox') {
+                    $base = Join-Path $u.FullName ($script:BhFirefox.Replace('\', $sep))
+                    if (-not (Test-Path -LiteralPath $base -PathType Container)) { continue }
+                    $dirs = @(Get-ChildItem -LiteralPath $base -Directory -Force | Sort-Object Name)
+                    $kind = 'firefox'; $file = 'places.sqlite'
+                } else {
+                    $base = Join-Path $u.FullName ($script:BhChromium[$browser].Replace('\', $sep))
+                    if (-not (Test-Path -LiteralPath $base -PathType Container)) { continue }
+                    $dirs = @(Get-Item -LiteralPath $base -Force) + @(Get-ChildItem -LiteralPath $base -Directory -Force | Where-Object { $_.Name -eq 'Default' -or $_.Name -like 'Profile *' } | Sort-Object Name)
+                    $kind = 'chromium'; $file = 'History'
                 }
-            }
-            $fox = Join-Path $u.FullName ($script:BhFirefox.Replace('\', $sep))
-            if (-not (Test-Path -LiteralPath $fox -PathType Container)) { continue }
-            foreach ($d in @(Get-ChildItem -LiteralPath $fox -Directory -Force)) {
-                $db = Get-BhDb $d 'places.sqlite' $u.FullName
-                if ($db) { [pscustomobject]@{ Browser = 'firefox'; Kind = 'firefox'; User = $u.Name; Profile = $d.Name; Db = $db; UserDir = $u.FullName; RealUserDir = $real } }
+                if ($skipTo -and -not @($dirs | Where-Object { "$bpos$($_.Name)" -eq $skipTo })) { $skipTo = '' }
+                foreach ($d in $dirs) {
+                    $pos = "$bpos$($d.Name)"
+                    if ($skipTo) { if ($pos -ne $skipTo) { continue }; $skipTo = '' }
+                    if (Test-BhOutOfTime $script:BhDiscoverySeconds) { & $cut $pos; return }
+                    $db = Get-BhDb $d $file $u.FullName
+                    if ($db) { [pscustomobject]@{ Browser = $browser; Kind = $kind; User = $u.Name; Profile = $d.Name; Db = $db; UserDir = $u.FullName; RealUserDir = $real } }
+                }
             }
         } catch {
             $Errors.Add("profiles $($u.Name): $($_.Exception.Message)")
         }
     }
 }
-function Test-BhOutOfTime { $null -ne $script:BhRunClock -and $script:BhRunClock.Elapsed.TotalSeconds -ge $script:BhRunSeconds }
+function Test-BhOutOfTime([double]$Limit = $script:BhRunSeconds) { $null -ne $script:BhRunClock -and $script:BhRunClock.Elapsed.TotalSeconds -ge $Limit }
+function Test-BhBudgetError($Exception) {
+    for ($e = $Exception; $null -ne $e; $e = $e.InnerException) { if ($e -is [RelianBhBudgetException]) { return $true } }
+    $false
+}
 function Get-BhEpoch([string]$Kind) {
     if ($Kind -eq 'chromium') { return [DateTime]::new(1601, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) }
     [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
@@ -313,7 +357,7 @@ function Get-BhNow([string]$Kind) {
     [long](($now - (Get-BhEpoch $Kind)).Ticks / 10)
 }
 function Copy-BhShared([string]$From, [string]$To, [string]$RealUserDir) {
-    if (Test-BhOutOfTime) { throw "time budget reached before copying $From" }
+    if (Test-BhOutOfTime) { throw [RelianBhBudgetException]::new("time budget reached before copying $From") }
     $src = [IO.File]::Open($From, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
     try {
         $real = [string](& $script:BhHandlePath $src)
@@ -326,7 +370,7 @@ function Copy-BhShared([string]$From, [string]$To, [string]$RealUserDir) {
             while (($n = $src.Read($buf, 0, $buf.Length)) -gt 0) {
                 $script:BhCopyLeft -= $n
                 if ($script:BhCopyLeft -lt 0) { throw "$From grew over the size cap while it was copied" }
-                if (Test-BhOutOfTime) { throw "time budget reached while copying $From" }
+                if (Test-BhOutOfTime) { throw [RelianBhBudgetException]::new("time budget reached while copying $From") }
                 $dst.Write($buf, 0, $n)
             }
         } finally { $dst.Dispose() }
@@ -400,6 +444,18 @@ function Read-BhState([string]$Path) {
         foreach ($p in $j.profiles.PSObject.Properties) { if ([string]$p.Value -match '^\d+(:\d+)?$') { $state[$p.Name] = [string]$p.Value } }
         $r = $j.PSObject.Properties['resume']
         if ($r -and $r.Value) { $script:BhResume = [string]$r.Value }
+        $r = $j.PSObject.Properties['discover']
+        if ($r -and $r.Value) { $script:BhDiscoverFrom = [string]$r.Value }
+        $r = $j.PSObject.Properties['timeouts']
+        if ($r -and $r.Value) {
+            foreach ($t in $r.Value.PSObject.Properties) {
+                $m = [regex]::Match([string]$t.Value, '^([0-9]{1,6})\|(.*)$')
+                $n = 0
+                if ($m.Success -and [int]::TryParse($m.Groups[1].Value, [Globalization.NumberStyles]::None, [Globalization.CultureInfo]::InvariantCulture, [ref]$n)) {
+                    $script:BhTimeouts[$t.Name] = [pscustomobject]@{ Count = $n; Stamp = $m.Groups[2].Value }
+                } else { $script:BhStateNotes.Add("dropped a malformed time-out entry for $($t.Name); its cursor is kept") }
+            }
+        }
     } catch {
         $script:BhStateError = "state.json unreadable, every profile starts again at now: $($_.Exception.Message)"
         return @{}
@@ -431,13 +487,19 @@ function Invoke-BhCollect([string]$Root, [string]$UsersRoot) {
     try { Invoke-BhCollectLocked $Root $UsersRoot } finally { $lock.Dispose() }
 }
 function Save-BhState([string]$Path, $Profiles, $Errors, $Notes, [string]$Resume) {
-    $json = ConvertTo-Json -InputObject ([ordered]@{ lastRun = [DateTime]::UtcNow.ToString('o'); errors = @($Errors); notes = @($Notes); resume = $Resume; profiles = $Profiles }) -Depth 3
+    $to = [ordered]@{}
+    foreach ($k in $script:BhTimeouts.Keys) { $to[$k] = "$($script:BhTimeouts[$k].Count)|$($script:BhTimeouts[$k].Stamp)" }
+    $json = ConvertTo-Json -InputObject ([ordered]@{ lastRun = [DateTime]::UtcNow.ToString('o'); errors = @($Errors); notes = @($Notes); resume = $Resume; discover = $script:BhDiscoveryNext; timeouts = $to; profiles = $Profiles }) -Depth 3
     [IO.File]::WriteAllText("$Path.new", $json, (New-Object Text.UTF8Encoding($false)))
     if (Test-Path -LiteralPath $Path) { [IO.File]::Replace("$Path.new", $Path, [NullString]::Value) } else { [IO.File]::Move("$Path.new", $Path) }
 }
 function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
-    $script:BhRunClock = [Diagnostics.Stopwatch]::StartNew()
+    $script:BhRunClock = & $script:BhNewClock
     $script:BhDiscoveryCut = $false
+    $script:BhDiscoveryNext = ''
+    $script:BhDiscoverFrom = ''
+    $script:BhTimeouts = @{}
+    $script:BhStateNotes = [Collections.Generic.List[string]]::new()
     $tmp = Join-Path $Root 'tmp'
     if (-not (Test-Path -LiteralPath $tmp)) { New-Item -ItemType Directory -Path $tmp | Out-Null }
     $statePath = Join-Path $Root 'state.json'
@@ -448,13 +510,19 @@ function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
     $errors = [Collections.Generic.List[string]]::new()
     $notes = [Collections.Generic.List[string]]::new()
     if ($script:BhStateError) { $errors.Add($script:BhStateError) }
+    foreach ($m in $script:BhSetAside) { $errors.Add($m) }
+    $script:BhSetAside.Clear()
+    foreach ($m in $script:BhStateNotes) { $notes.Add($m) }
     $new = [ordered]@{}
     foreach ($k in $old.Keys) { $new[$k] = [string]$old[$k] }
     $seen = @{}
-    try { $profiles = @(Get-BhProfiles $UsersRoot $errors) } catch { $profiles = @(); $errors.Add("profiles: $($_.Exception.Message)") }
+    try { $profiles = @(Get-BhProfiles $UsersRoot $errors $script:BhDiscoverFrom) } catch { $profiles = @(); $errors.Add("profiles: $($_.Exception.Message)") }
     if ($script:BhDiscoveryCut) {
-        $notes.Add('time budget reached during discovery; the profiles not reached wait for the next run')
-        $profiles = @()
+        $notes.Add("discovery ran out of its time share at $($script:BhDiscoveryNext); it starts there next run")
+    }
+    foreach ($p in $profiles) {
+        $key = "$($p.Browser)|$($p.User)|$($p.Profile)"
+        if (-not $old.ContainsKey($key) -and -not $new.Contains($key)) { $new[$key] = [string](Get-BhNow $p.Kind) }
     }
     $profiles = @($profiles | Sort-Object { "$($_.Browser)|$($_.User)|$($_.Profile)" })
     $start = 0
@@ -463,11 +531,18 @@ function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
     $resume = ''
     [long]$runBytes = 0
     $enc = New-Object Text.UTF8Encoding($false)
-    foreach ($p in $profiles) {
+    for ($pi = 0; $pi -lt $profiles.Count; $pi++) {
+        $p = $profiles[$pi]
         $key = "$($p.Browser)|$($p.User)|$($p.Profile)"
         if ($seen.ContainsKey($key)) { continue }
         $seen[$key] = $true
-        if (-not $old.ContainsKey($key)) { $new[$key] = [string](Get-BhNow $p.Kind); continue }
+        if (-not $old.ContainsKey($key)) { continue }
+        $stamp = try { Get-BhStamp $p.Db } catch { '' }
+        $to = $script:BhTimeouts[$key]
+        if ($to -and $to.Count -ge $script:BhMaxTimeouts -and $to.Stamp -eq $stamp) {
+            if ($errors.Count -lt 20) { $errors.Add("$($key): skipped, its copy ran out of time $($script:BhMaxTimeouts) runs in a row; it is read again once its history file changes") }
+            continue
+        }
         if (Test-BhOutOfTime) { $notes.Add("time budget reached at $($key); it and the profiles after it wait for the next run"); $resume = $key; break }
         $cur = $old[$key].Split(':')
         [long]$mark = $cur[0]
@@ -485,16 +560,24 @@ function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
                 $mark = $v.Time; $markId = $v.Id
             }
         } catch {
-            if ($_.Exception.Message -like 'time budget*') { $notes.Add("time budget reached at $($key) while copying; it waits for the next run"); $resume = $key; Save-BhState $statePath $new $errors $notes $resume; break }
+            if (Test-BhBudgetError $_.Exception) {
+                $n = if ($to -and $to.Stamp -eq $stamp) { $to.Count + 1 } else { 1 }
+                $script:BhTimeouts[$key] = [pscustomobject]@{ Count = $n; Stamp = $stamp }
+                $resume = $profiles[($pi + 1) % $profiles.Count]
+                $resume = "$($resume.Browser)|$($resume.User)|$($resume.Profile)"
+                $notes.Add("time budget reached at $($key) ($n in a row); the next run starts after it")
+                Save-BhState $statePath $new $errors $notes $resume
+                break
+            }
             if ($errors.Count -lt 20) { $errors.Add("$($key): $($_.Exception.Message)") }
         }
+        [void]$script:BhTimeouts.Remove($key)
         Write-BhLog $logPath $chunk.ToArray()
         $new[$key] = "$($mark):$($markId)"
         if ($full) { $notes.Add("output budget reached at $($key); the rest follows next run"); $resume = $key }
         Save-BhState $statePath $new $errors $notes $resume
         if ($full) { break }
     }
-    if ($script:BhDiscoveryCut) { $resume = $script:BhResume }
     Save-BhState $statePath $new $errors $notes $resume
     $script:BhRunClock = $null
     $errors.ToArray()
@@ -520,16 +603,30 @@ function Invoke-BhInstall([string]$Root, [string]$UsersRoot) {
 }
 function Invoke-BhUninstall([string]$Root) {
     & $script:BhUnregisterTask
-    if (-not (Test-Path -LiteralPath $Root)) { return }
-    $why = Get-BhUntrusted $Root $script:BhWriteMask
-    if ($why) { throw "Not removing $($Root): $why" }
-    foreach ($n in 'Invoke-BrowserHistory.ps1', 'browser-history.json', 'browser-history.json.1', 'state.json', 'state.json.new', 'run.lock') {
-        $p = Join-Path $Root $n
-        if (Test-Path -LiteralPath $p) { [IO.File]::Delete($p) }
+    $why = Get-BhUntrustedAncestor $Root
+    if ($why) { throw "Not removing $($Root): $why; nothing was touched" }
+    $leaf = Split-Path -Leaf $Root
+    $parent = Split-Path $Root
+    $olds = @()
+    if (Test-Path -LiteralPath $parent -PathType Container) {
+        $olds = @(Get-ChildItem -LiteralPath $parent -Force | Where-Object { $_.Name -like "$leaf.old-*" } | ForEach-Object FullName)
     }
-    $tmp = Join-Path $Root 'tmp'
-    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
-    if (-not (Get-ChildItem -LiteralPath $Root -Force)) { [IO.Directory]::Delete($Root, $false) }
+    if (Test-Path -LiteralPath $Root) {
+        $why = Get-BhUntrusted $Root $script:BhPrivateMask
+        if (-not $why) { $why = Get-BhUntrustedChild $Root }
+        if ($why) { throw "Not removing $($Root): $why" }
+        foreach ($n in 'Invoke-BrowserHistory.ps1', 'browser-history.json', 'browser-history.json.1', 'state.json', 'state.json.new', 'run.lock') {
+            $p = Join-Path $Root $n
+            if (Test-Path -LiteralPath $p) { [IO.File]::Delete($p) }
+        }
+        $tmp = Join-Path $Root 'tmp'
+        if (Test-Path -LiteralPath $tmp) {
+            foreach ($f in @(Get-ChildItem -LiteralPath $tmp -Force -File)) { if (-not (Test-BhLink $f)) { [IO.File]::Delete($f.FullName) } }
+            if (-not (Get-ChildItem -LiteralPath $tmp -Force)) { [IO.Directory]::Delete($tmp, $false) }
+        }
+        if (-not (Get-ChildItem -LiteralPath $Root -Force)) { [IO.Directory]::Delete($Root, $false) }
+    }
+    $olds
 }
 if ($env:RELIAN_DEPLOY_TEST -eq '1') {
     return
@@ -542,7 +639,11 @@ try {
             Write-Output 'Relian browser history installed'
             exit 0
         }
-        'Uninstall' { Invoke-BhUninstall $Root; Write-Output 'Relian browser history removed'; exit 0 }
+        'Uninstall' {
+            foreach ($o in @(Invoke-BhUninstall $Root)) { Write-Output "left for an administrator to inspect and delete by hand: $o" }
+            Write-Output 'Relian browser history removed'
+            exit 0
+        }
         'Collect' {
             Lock-BhRoot $Root
             $env:TEMP = $env:TMP = Join-Path $Root 'tmp'
