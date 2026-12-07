@@ -14,12 +14,12 @@ A loader, pasted once into your RMM tool, downloads one script from this repo an
 
 Each release is one commit on `main` with an annotated tag `vYYYY.MM.DD` (a later release the same day adds `.1`, `.2`, ...). `SHA256SUMS` in each release holds the SHA256 of every other file.
 
-1. Pick a tag and find its commit: `git ls-remote https://github.com/Relianco/device-scripts 'refs/tags/v2026.11.28^{}'`
-2. Build URLs on that commit, never on a branch or tag: `https://raw.githubusercontent.com/Relianco/device-scripts/<commit>/<path>`. Below, `<raw>` stands for everything before `<path>`.
+1. Pick a tag and find its commit: `git ls-remote https://github.com/Relian-Tech/device-scripts 'refs/tags/v2026.11.28^{}'`
+2. Build URLs on that commit, never on a branch or tag: `https://raw.githubusercontent.com/Relian-Tech/device-scripts/<commit>/<path>`. Below, `<raw>` stands for everything before `<path>`.
 3. Take the file's hash from `<raw>/SHA256SUMS` and check it against the bytes:
 
 ```
-git clone --branch v2026.11.28 --depth 1 https://github.com/Relianco/device-scripts
+git clone --branch v2026.11.28 --depth 1 https://github.com/Relian-Tech/device-scripts
 cd device-scripts && sha256sum -c SHA256SUMS
 ```
 

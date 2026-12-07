@@ -13,7 +13,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-$script:AeSourcePattern = '\Ahttps://raw\.githubusercontent\.com/Relianco/device-scripts/[0-9a-f]{40}\z'
+$script:AeSourcePattern = '\Ahttps://raw\.githubusercontent\.com/Relian-Tech/device-scripts/[0-9a-f]{40}\z'
 $script:AePackagePath = 'windows/packages/autoelevate/Invoke-AutoElevate.ps1'
 $script:AeRecoveryPath = 'windows/packages/autoelevate/reference/ServiceRecovery.ps1'
 $script:AeAgentPath = "${env:ProgramFiles(x86)}\AutoElevate\AutoElevateAgent.exe"
@@ -97,7 +97,7 @@ function Get-AeRefusal {
     if (-not [regex]::IsMatch($CompanyName, $names) -or -not [regex]::IsMatch($LocationName, $names)) { return 'CompanyName and LocationName are required' }
     if (-not [regex]::IsMatch($CompanyInitials, '\A[A-Za-z0-9]{2,5}\z')) { return 'CompanyInitials must be 2 to 5 letters or digits' }
     if ($ElevationMode -cnotin @('audit', 'live', 'policy')) { return 'ElevationMode must be audit, live or policy' }
-    if ($SourceUrl -cnotmatch $script:AeSourcePattern) { return 'SourceUrl must be https://raw.githubusercontent.com/Relianco/device-scripts/<40-hex commit>' }
+    if ($SourceUrl -cnotmatch $script:AeSourcePattern) { return 'SourceUrl must be https://raw.githubusercontent.com/Relian-Tech/device-scripts/<40-hex commit>' }
     if ($AutoElevateSha256 -notmatch '\A[0-9a-fA-F]{64}\z' -or $RecoverySha256 -notmatch '\A[0-9a-fA-F]{64}\z') { return 'AutoElevateSha256 and RecoverySha256 must be 64 hex characters' }
     return ''
 }

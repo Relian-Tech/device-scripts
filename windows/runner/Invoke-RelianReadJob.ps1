@@ -13,7 +13,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
-$script:UrlPattern = '\Ahttps://(?:raw\.githubusercontent\.com/Relianco/device-scripts/[0-9a-f]{40}/windows/read/(?<job>[a-z0-9-]+)/Invoke-[A-Za-z]+\.ps1|relianpub\.blob\.core\.windows\.net/pub/sec/(?<job>[a-z0-9-]+)-(?<sha>[0-9a-f]{64})\.ps1)\z'
+$script:UrlPattern = '\Ahttps://(?:raw\.githubusercontent\.com/Relian-Tech/device-scripts/[0-9a-f]{40}/windows/read/(?<job>[a-z0-9-]+)/Invoke-[A-Za-z]+\.ps1|relianpub\.blob\.core\.windows\.net/pub/sec/(?<job>[a-z0-9-]+)-(?<sha>[0-9a-f]{64})\.ps1)\z'
 $script:JobPattern = '\A[a-z0-9][a-z0-9-]{0,63}\z'
 $script:PackageMaxBytes = 1048576
 $script:ResultField = 'relianJobResult'

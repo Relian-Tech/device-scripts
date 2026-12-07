@@ -135,19 +135,22 @@ function Get-AscLapsKind {
 }
 function Protect-AscBackup {
     param($Value, [string]$RecipientKey)
-    $modulus = [Convert]::FromBase64String($RecipientKey)
-    if ($modulus.Length -lt 256) { throw 'RecipientKey must be an RSA modulus of 2048 bits or more.' }
     $json = [Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Depth 6 -Compress))
     $ms = [IO.MemoryStream]::new()
     $gz = [IO.Compression.GZipStream]::new($ms, [IO.Compression.CompressionMode]::Compress)
     $gz.Write($json, 0, $json.Length); $gz.Dispose()
-    $plain = $ms.ToArray()
+    return Protect-RelianSecret -Plain $ms.ToArray() -RecipientKey $RecipientKey
+}
+function Protect-RelianSecret {
+    param([byte[]]$Plain, [string]$RecipientKey)
+    $modulus = [Convert]::FromBase64String($RecipientKey)
+    if ($modulus.Length -lt 256) { throw 'RecipientKey must be an RSA modulus of 2048 bits or more.' }
     $aes = [Security.Cryptography.AesCryptoServiceProvider]::new()
     $rsa = [Security.Cryptography.RSACryptoServiceProvider]::new()
     try {
         $aes.KeySize = 256; $aes.Mode = 'CBC'; $aes.Padding = 'PKCS7'
         $aes.GenerateKey(); $aes.GenerateIV()
-        $cipher = $aes.CreateEncryptor().TransformFinalBlock($plain, 0, $plain.Length)
+        $cipher = $aes.CreateEncryptor().TransformFinalBlock($Plain, 0, $Plain.Length)
         $p = [Security.Cryptography.RSAParameters]::new()
         $p.Modulus = $modulus; $p.Exponent = [byte[]](1, 0, 1)
         $rsa.ImportParameters($p)
