@@ -26,6 +26,11 @@ $script:BhLockWaitMs = 60000
 $script:BhMaxCopyBytes = 512MB
 $script:BhSqlMaxLength = 16MB
 $script:BhRunSeconds = 150
+$script:BhTaskSeconds = 210
+$script:BhTaskLimitSeconds = 240
+$script:BhTaskLeft = [double]::PositiveInfinity
+$script:BhTaskRun = $false
+$script:BhProcessStart = { [Diagnostics.Process]::GetCurrentProcess().StartTime }
 $script:BhRunClock = $null
 $script:BhNewClock = { [Diagnostics.Stopwatch]::StartNew() }
 $script:BhSetAside = [Collections.Generic.List[string]]::new()
@@ -67,7 +72,7 @@ $script:BhRegisterTask = {
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $action = New-ScheduledTaskAction -Execute $ps -Argument $Arguments
     $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 4) -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 4) -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 6
     $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
     Register-ScheduledTask -TaskPath $script:BhTaskPath -TaskName $script:BhTaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
 }
@@ -307,7 +312,7 @@ function Get-BhProfiles([string]$UsersRoot, $Errors, [string]$Start = '') {
     if ($all.Count) { $all = @($all[$first..($all.Count - 1)]) + @(if ($first) { $all[0..($first - 1)] }) }
     $cut = { param($Position) $script:BhDiscoveryCut = $true; $script:BhDiscoveryNext = $Position }
     foreach ($u in $all) {
-        if (Test-BhOutOfTime $script:BhDiscoverySeconds) { & $cut $u.Name; return }
+        if (Test-BhOutOfTime $script:BhDiscoverySeconds) { & $cut $(if ($u.Name -eq $startUser -and $Start) { $Start } else { $u.Name }); return }
         if (Test-BhLink $u) { continue }
         $resumeAt = if ($u.Name -eq $startUser -and $Start.Contains('|')) { $Start } else { '' }
         try {
@@ -343,7 +348,8 @@ function Get-BhProfiles([string]$UsersRoot, $Errors, [string]$Start = '') {
         }
     }
 }
-function Test-BhOutOfTime([double]$Limit = $script:BhRunSeconds) { $null -ne $script:BhRunClock -and $script:BhRunClock.Elapsed.TotalSeconds -ge $Limit }
+function Test-BhOutOfTime([double]$Limit = $script:BhRunSeconds) { $null -ne $script:BhRunClock -and $script:BhRunClock.Elapsed.TotalSeconds -ge [Math]::Min($Limit, $script:BhTaskLeft) }
+function Get-BhRunBudget { [Math]::Min([double]$script:BhRunSeconds, $script:BhTaskLeft) }
 function Test-BhBudgetError($Exception) {
     for ($e = $Exception; $null -ne $e; $e = $e.InnerException) { if ($e -is [RelianBhBudgetException]) { return $true } }
     $false
@@ -407,15 +413,15 @@ function Read-BhVisits($Profile, [long]$After, [long]$AfterId, [string]$Tmp) {
             if ($try -ge 3) { throw 'the history file changed during every copy' }
         }
         if ($Profile.Kind -eq 'chromium') {
-            $sql = 'SELECT v.visit_time, u.url, u.title, v.transition, v.id FROM visits v JOIN urls u ON u.id = v.url WHERE (v.visit_time > ?1 OR (v.visit_time = ?1 AND v.id > ?3)) AND (v.transition & 255) <> 3 ORDER BY v.visit_time, v.id LIMIT ?2'
+            $sql = 'SELECT v.visit_time, u.url, u.title, v.transition, v.id FROM visits v JOIN urls u ON u.id = v.url WHERE (v.visit_time > ?1 OR (v.visit_time = ?1 AND v.id > ?3)) AND (v.transition & 255) <> 3 AND (v.transition & 0x20000000) <> 0 ORDER BY v.visit_time, v.id LIMIT ?2'
         } else {
-            $sql = 'SELECT h.visit_date, p.url, p.title, h.visit_type, h.id FROM moz_historyvisits h JOIN moz_places p ON p.id = h.place_id WHERE (h.visit_date > ?1 OR (h.visit_date = ?1 AND h.id > ?3)) ORDER BY h.visit_date, h.id LIMIT ?2'
+            $sql = 'SELECT h.visit_date, p.url, p.title, h.visit_type, h.id FROM moz_historyvisits h JOIN moz_places p ON p.id = h.place_id WHERE (h.visit_date > ?1 OR (h.visit_date = ?1 AND h.id > ?3)) AND NOT EXISTS (SELECT 1 FROM moz_historyvisits r WHERE r.from_visit = h.id AND r.visit_type IN (5, 6)) ORDER BY h.visit_date, h.id LIMIT ?2'
         }
         $db = [RelianBhSqlite]::Open($copy, $false)
         try {
             [void][RelianBhSqlite]::Query($db, 'PRAGMA trusted_schema=OFF', [object[]]@())
-            $left = $script:BhRunSeconds
-            if ($script:BhRunClock) { $left = [Math]::Max(0, $script:BhRunSeconds - $script:BhRunClock.Elapsed.TotalSeconds) }
+            $left = Get-BhRunBudget
+            if ($script:BhRunClock) { $left = [Math]::Max(0, $left - $script:BhRunClock.Elapsed.TotalSeconds) }
             [RelianBhSqlite]::Guard($db, [DateTime]::UtcNow.AddSeconds($left), $script:BhSqlMaxLength)
             $rows = [RelianBhSqlite]::Query($db, $sql, [object[]]@($After, [long]$script:BhMaxRowsPerProfile, $AfterId))
         } finally { [RelianBhSqlite]::Close($db) }
@@ -495,6 +501,11 @@ function Save-BhState([string]$Path, $Profiles, $Errors, $Notes, [string]$Resume
 }
 function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
     $script:BhRunClock = & $script:BhNewClock
+    $script:BhTaskLeft = [double]::PositiveInfinity
+    if ($script:BhTaskRun) { try {
+        $age = ([DateTime]::UtcNow - (& $script:BhProcessStart).ToUniversalTime()).TotalSeconds
+        if ($age -le $script:BhTaskLimitSeconds) { $script:BhTaskLeft = $script:BhTaskSeconds - [Math]::Max(0, $age) }
+    } catch { } }
     $script:BhDiscoveryCut = $false
     $script:BhDiscoveryNext = ''
     $script:BhDiscoverFrom = ''
@@ -562,6 +573,7 @@ function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
         } catch {
             if (Test-BhBudgetError $_.Exception) {
                 $n = if ($to -and $to.Stamp -eq $stamp) { $to.Count + 1 } else { 1 }
+                if ((Get-BhRunBudget) -lt $script:BhRunSeconds) { $n-- }
                 $script:BhTimeouts[$key] = [pscustomobject]@{ Count = $n; Stamp = $stamp }
                 $resume = $profiles[($pi + 1) % $profiles.Count]
                 $resume = "$($resume.Browser)|$($resume.User)|$($resume.Profile)"
@@ -595,6 +607,7 @@ function Invoke-BhInstall([string]$Root, [string]$UsersRoot) {
     try { $want = [BitConverter]::ToString($sha.ComputeHash($bytes)) } finally { $sha.Dispose() }
     $why = Get-BhUntrusted $target $script:BhPrivateMask
     if ($why -or (Get-FileHash -Algorithm SHA256 -LiteralPath $target).Hash -ne $want.Replace('-', '')) { throw "install stopped: $target is not the private copy it should be $why" }
+    $script:BhTaskRun = $false
     $errors = @(Invoke-BhCollect $Root $UsersRoot)
     $fatal = @($errors | Where-Object { $_ -like 'profiles: *' -or $_ -like 'another collection run*' })
     if ($fatal.Count) { throw "install stopped: $($fatal -join '; ')" }
@@ -649,6 +662,7 @@ try {
             $env:TEMP = $env:TMP = Join-Path $Root 'tmp'
             if (-not (Test-Path -LiteralPath $env:TEMP)) { New-Item -ItemType Directory -Path $env:TEMP | Out-Null }
             Initialize-BhSqlite
+            $script:BhTaskRun = $true
             $errors = @(Invoke-BhCollect $Root $UsersRoot)
             if ($errors.Count) { [Console]::Error.WriteLine(($errors -join "`n")); exit 1 }
             exit 0
