@@ -4,7 +4,8 @@ param(
     [string]$PackageSha256,
     [string]$Job,
     [string]$JobArguments,
-    [string]$RequestId
+    [string]$RequestId,
+    [string]$TimeoutSeconds
 )
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
     Write-Output "refused: PowerShell is in $($ExecutionContext.SessionState.LanguageMode) mode"
@@ -13,7 +14,7 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Set-StrictMode -Version Latest
-$script:UrlPattern = '\Ahttps://(?:raw\.githubusercontent\.com/Relian-Tech/device-scripts/[0-9a-f]{40}/windows/read/(?<job>[a-z0-9-]+)/Invoke-[A-Za-z]+\.ps1|relianpub\.blob\.core\.windows\.net/pub/sec/(?<job>[a-z0-9-]+)-(?<sha>[0-9a-f]{64})\.ps1)\z'
+$script:UrlPattern = '\Ahttps://(?:raw\.githubusercontent\.com/Relian-Tech/device-scripts/[0-9a-f]{40}/windows/(?:read|change)/(?<job>[a-z0-9-]+)/Invoke-[A-Za-z]+\.ps1|relianpub\.blob\.core\.windows\.net/pub/sec/(?<job>[a-z0-9-]+)-(?<sha>[0-9a-f]{64})\.ps1)\z'
 $script:JobPattern = '\A[a-z0-9][a-z0-9-]{0,63}\z'
 $script:PackageMaxBytes = 1048576
 $script:ResultField = 'relianJobResult'
@@ -230,7 +231,7 @@ function Complete-RelianReadJob {
 }
 function Invoke-RelianReadJob {
     [CmdletBinding()]
-    param([string]$PackageUrl, [string]$PackageSha256, [string]$Job, [AllowEmptyString()][string]$JobArguments, [string]$RequestId)
+    param([string]$PackageUrl, [string]$PackageSha256, [string]$Job, [AllowEmptyString()][string]$JobArguments, [string]$RequestId, [AllowEmptyString()][string]$TimeoutSeconds)
     if ($RequestId -cnotmatch '\A[0-9a-f]{32}\z') { Write-Host 'RequestId must be 32 lowercase hex characters'; return 1 }
     if ($Job -cnotmatch $script:JobPattern) {
         return Complete-RelianReadJob -RequestId $RequestId -JobName $null -ExitCode -1 -ResultJson $null -ErrorText 'invalid job'
@@ -251,6 +252,13 @@ function Invoke-RelianReadJob {
     if ($url.Groups['sha'].Success -and $url.Groups['sha'].Value -cne $PackageSha256) {
         return Complete-RelianReadJob -RequestId $RequestId -JobName $Job -ExitCode -1 -ResultJson $null -ErrorText 'package hash does not match URL'
     }
+    $timeoutMs = $script:ChildTimeoutMs
+    if ($TimeoutSeconds) {
+        if ($TimeoutSeconds -cnotmatch '\A[1-9][0-9]{2,3}\z' -or [int]$TimeoutSeconds -lt 120 -or [int]$TimeoutSeconds -gt 3600) {
+            return Complete-RelianReadJob -RequestId $RequestId -JobName $Job -ExitCode -1 -ResultJson $null -ErrorText 'bad timeout'
+        }
+        $timeoutMs = 1000 * [int]$TimeoutSeconds
+    }
     $parsed = ConvertTo-RelianJobArgumentList -JobArguments $JobArguments
     if ($parsed.Error) {
         return Complete-RelianReadJob -RequestId $RequestId -JobName $Job -ExitCode -1 -ResultJson $null -ErrorText $parsed.Error
@@ -260,9 +268,9 @@ function Invoke-RelianReadJob {
         return Complete-RelianReadJob -RequestId $RequestId -JobName $Job -ExitCode -1 -ResultJson $null -ErrorText $package.Error
     }
     $childArguments = @('-DeploymentType', 'Install', '-Action', 'Install', '-PinVersion', '1.0.0') + @($parsed.Arguments)
-    try { $child = & $script:RunChild $package.File $childArguments $script:ChildTimeoutMs } finally { $package.Lock.Dispose() }
+    try { $child = & $script:RunChild $package.File $childArguments $timeoutMs } finally { $package.Lock.Dispose() }
     if ($child.TimedOut) {
-        return Complete-RelianReadJob -RequestId $RequestId -JobName $Job -ExitCode -1 -ResultJson $null -ErrorText 'package timed out after 120 s'
+        return Complete-RelianReadJob -RequestId $RequestId -JobName $Job -ExitCode -1 -ResultJson $null -ErrorText ('package timed out after ' + ($timeoutMs / 1000) + ' s')
     }
     $exit = [int]$child.ExitCode
     $text = [string]$child.Stdout
@@ -284,4 +292,4 @@ function Invoke-RelianReadJob {
     return Complete-RelianReadJob -RequestId $RequestId -JobName $Job -ExitCode $exit -ResultJson $resultJson -ErrorText $err
 }
 if ($env:RELIAN_DEPLOY_TEST -eq '1' -and $MyInvocation.InvocationName -eq '.') { return }
-exit ([int](Invoke-RelianReadJob -PackageUrl $PackageUrl -PackageSha256 $PackageSha256 -Job $Job -JobArguments $JobArguments -RequestId $RequestId))
+exit ([int](Invoke-RelianReadJob -PackageUrl $PackageUrl -PackageSha256 $PackageSha256 -Job $Job -JobArguments $JobArguments -RequestId $RequestId -TimeoutSeconds $TimeoutSeconds))

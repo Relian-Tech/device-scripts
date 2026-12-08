@@ -6,7 +6,7 @@ Scripts that a managed Windows device downloads and runs. Copyright Relian Techn
 
 A loader, pasted once into your RMM tool, downloads one script from this repo and runs it only when its SHA256 matches the hash you passed. Run loaders as System.
 
-- **Empty hash:** exit 0, nothing downloaded (the off switch). `Invoke-RelianReadJob` and `Invoke-RelianChangeJob` refuse an empty hash with exit 1.
+- **Empty hash:** exit 0, nothing downloaded (the off switch). `Invoke-RelianReadJob` refuses an empty hash with exit 1.
 - **Hash mismatch:** exit 1, no retry.
 - **URL with userinfo** (`https://user@host`): exit 1 before any download.
 
@@ -59,13 +59,10 @@ Exit 0 healthy or fixed, 1 drift under `-ReportOnly`, 2 failed.
 
 ### windows/runner/Invoke-RelianReadJob.ps1
 
-Runs one read-only job from `windows/read/<job>/Invoke-<Name>.ps1`.
+Runs one job from `windows/read/<job>/Invoke-<Name>.ps1` (reads only) or `windows/change/<job>/Invoke-<Name>.ps1` (changes the device, such as `uninstall-app`).
 
 - `-PackageUrl`: on a 40-hex commit. `-PackageSha256`: 64 lowercase hex characters.
 - `-Job`: the `<job>` folder name. `-JobArguments`: base64 of a flat JSON object of strings. `-RequestId`: 32 lowercase hex characters.
+- `-TimeoutSeconds` (optional): 120 to 3600, default 120.
 
 It prints one JSON line of at most 8000 bytes.
-
-### windows/runner/Invoke-RelianChangeJob.ps1
-
-Runs one job that changes the device, from `windows/change/<job>/Invoke-<Name>.ps1`, such as `uninstall-app`. Same parameters and result line as `Invoke-RelianReadJob`, plus `-TimeoutSeconds` (optional, 120 to 3600, default 120). It refuses a `windows/read/` job, and `Invoke-RelianReadJob` refuses a `windows/change/` job.
