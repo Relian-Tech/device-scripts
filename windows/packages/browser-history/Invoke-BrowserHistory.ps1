@@ -37,6 +37,7 @@ $script:BhSetAside = [Collections.Generic.List[string]]::new()
 $script:BhDiscoverySeconds = 75
 $script:BhMaxTimeouts = 3
 $script:BhCopyLeft = $script:BhMaxCopyBytes
+$script:BhFullReadMinutes = 60
 $script:BhRunBytes = 4MB
 $script:BhDirSddl = 'O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)'
 $script:BhTrusted = @('SY', 'BA', 'S-1-5-18', 'S-1-5-32-544')
@@ -60,6 +61,7 @@ $script:BhChromium = [ordered]@{
 }
 $script:BhFirefox = 'AppData\Roaming\Mozilla\Firefox\Profiles'
 $script:BhNow = $null
+$script:BhInterop = ''
 $script:BhReadSddl = { param($Path) (Get-Acl -LiteralPath $Path).Sddl }
 $script:BhNewLockedDir = {
     param($Path, $Sddl)
@@ -71,7 +73,7 @@ $script:BhRegisterTask = {
     param($ScriptPath, $Arguments)
     $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $action = New-ScheduledTaskAction -Execute $ps -Argument $Arguments
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 5)
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 15)
     $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 4) -MultipleInstances IgnoreNew -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 6
     $principal = New-ScheduledTaskPrincipal -UserId 'S-1-5-18' -LogonType ServiceAccount -RunLevel Highest
     Register-ScheduledTask -TaskPath $script:BhTaskPath -TaskName $script:BhTaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Force -ErrorAction Stop | Out-Null
@@ -83,12 +85,15 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     $script:BhHandlePath = { param($Stream) (Get-Item -LiteralPath "/proc/self/fd/$($Stream.SafeFileHandle.DangerousGetHandle().ToInt32())").LinkTarget }
     $script:BhDirPath = { param($Path) $r = [string](& realpath -- $Path); if ($LASTEXITCODE -ne 0) { throw "realpath failed for $Path ($LASTEXITCODE)" }; $r }
 }
+$script:BhSignedIn = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { { [RelianBhWin]::SignedInSessions() -gt 0 } } else { { $true } }
+$script:BhRegKeys = { param($Path) @(Get-ChildItem -LiteralPath $Path -ErrorAction Stop | ForEach-Object PSChildName) }
+$script:BhRegValue = { param($Path, $Name) $k = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue; if ($k) { $k.GetValue($Name) } }
 $script:BhUnregisterTask = {
     if (Get-ScheduledTask -TaskPath $script:BhTaskPath -TaskName $script:BhTaskName -ErrorAction SilentlyContinue) {
         Unregister-ScheduledTask -TaskPath $script:BhTaskPath -TaskName $script:BhTaskName -Confirm:$false -ErrorAction Stop
     }
 }
-function Initialize-BhSqlite([string]$Library = 'winsqlite3.dll') {
+function Initialize-BhSqlite([string]$Library = 'winsqlite3.dll', [string]$Cache = '') {
     if ('RelianBhSqlite' -as [type]) { return }
     $source = @'
 using System;
@@ -180,9 +185,6 @@ public static class RelianBhSqlite {
 }
 '@
     $win = @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
 public static class RelianBhWin {
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint GetFinalPathNameByHandleW(IntPtr h, StringBuilder buf, uint n, uint flags);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
@@ -196,6 +198,28 @@ public static class RelianBhWin {
         if (p.StartsWith(@"\\?\UNC\")) { return @"\\" + p.Substring(8); }
         return p.StartsWith(@"\\?\") ? p.Substring(4) : p;
     }
+    [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSEnumerateSessionsW(IntPtr server, int reserved, int version, out IntPtr info, out int count);
+    [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int infoClass, out IntPtr buffer, out int bytes);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr p);
+    [StructLayout(LayoutKind.Sequential)] struct WtsSession { public int SessionId; public IntPtr StationName; public int State; }
+    // Sessions a user is signed in to: WTSActive (0) or WTSDisconnected (4) with a user name (WTSUserName, 5). The logon
+    // screen and session 0 have none. A session whose user cannot be read counts as signed in.
+    public static int SignedInSessions() {
+        IntPtr info; int count;
+        if (!WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out info, out count)) { throw new Exception("WTSEnumerateSessions failed " + Marshal.GetLastWin32Error()); }
+        int n = 0;
+        try {
+            int size = Marshal.SizeOf(typeof(WtsSession));
+            for (int i = 0; i < count; i++) {
+                WtsSession s = (WtsSession)Marshal.PtrToStructure(new IntPtr(info.ToInt64() + (long)i * size), typeof(WtsSession));
+                if (s.State != 0 && s.State != 4) { continue; }
+                IntPtr name; int bytes;
+                if (!WTSQuerySessionInformationW(IntPtr.Zero, s.SessionId, 5, out name, out bytes)) { n++; continue; }
+                try { if (!String.IsNullOrEmpty(Marshal.PtrToStringUni(name))) { n++; } } finally { WTSFreeMemory(name); }
+            }
+        } finally { WTSFreeMemory(info); }
+        return n;
+    }
     // The same for a folder (FILE_READ_ATTRIBUTES, FILE_FLAG_BACKUP_SEMANTICS).
     public static string DirFinalPath(string path) {
         IntPtr h = CreateFileW(path, 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
@@ -204,8 +228,47 @@ public static class RelianBhWin {
     }
 }
 '@
-    Add-Type -TypeDefinition $source.Replace('__LIB__', $Library)
-    Add-Type -TypeDefinition $win
+    $source = ($source + $win).Replace('__LIB__', $Library)
+    if ($Cache) { $script:BhInterop = Import-BhInterop $source $Cache; return }
+    Add-Type -TypeDefinition $source
+    $script:BhInterop = 'compiled'
+}
+function Get-BhSha256([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { [BitConverter]::ToString($sha.ComputeHash($Bytes)).Replace('-', '') } finally { $sha.Dispose() }
+}
+function Import-BhInterop([string]$Source, [string]$Dir) {
+    $dll = Join-Path $Dir 'interop.dll'
+    $pin = Join-Path $Dir 'interop.sha256'
+    $want = Get-BhSha256 ([Text.Encoding]::UTF8.GetBytes($Source))
+    $dirOk = $false
+    try {
+        $dirOk = -not (Get-BhUntrusted $Dir $script:BhPrivateMask)
+        if ($dirOk -and (Test-Path -LiteralPath $dll -PathType Leaf) -and (Test-Path -LiteralPath $pin -PathType Leaf) -and
+            -not (Get-BhUntrusted $dll $script:BhPrivateMask) -and -not (Get-BhUntrusted $pin $script:BhPrivateMask)) {
+            $bytes = [IO.File]::ReadAllBytes($dll)
+            if ([IO.File]::ReadAllText($pin) -ceq "$want $(Get-BhSha256 $bytes)") {
+                [void][Reflection.Assembly]::Load($bytes)
+                return 'cache'
+            }
+        }
+    } catch { }
+    if (-not $dirOk) { Add-Type -TypeDefinition $Source; return 'compiled' }
+    $tmp = Join-Path $Dir 'tmp'
+    if (-not (Test-Path -LiteralPath $tmp)) { New-Item -ItemType Directory -Path $tmp | Out-Null }
+    Get-ChildItem -LiteralPath $tmp -Filter 'interop-*.dll' -Force -File | ForEach-Object { try { [IO.File]::Delete($_.FullName) } catch { } }
+    $out = Join-Path $tmp "interop-$([Guid]::NewGuid().ToString('N')).dll"
+    Add-Type -TypeDefinition $Source -OutputAssembly $out
+    try { $bytes = [IO.File]::ReadAllBytes($out) } finally { try { [IO.File]::Delete($out) } catch { } }
+    if (-not ('RelianBhSqlite' -as [type])) { [void][Reflection.Assembly]::Load($bytes) }
+    try {
+        foreach ($f in $dll, $pin) { [IO.File]::Delete($f) }
+        foreach ($w in @(@($dll, $bytes), @($pin, [Text.Encoding]::ASCII.GetBytes("$want $(Get-BhSha256 $bytes)")))) {
+            $f = [IO.File]::Open($w[0], [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $f.Write($w[1], 0, $w[1].Length) } finally { $f.Dispose() }
+        }
+    } catch { }
+    'compiled'
 }
 function Get-BhUntrusted([string]$Path, [long]$Mask) {
     $item = Get-Item -LiteralPath $Path -Force
@@ -279,17 +342,46 @@ function ConvertTo-BhUrl([string]$Url) {
     if ($at -ge 0) { $authority = $authority.Substring($at + 1) }
     Limit-BhText ($m.Groups[1].Value.ToLowerInvariant() + '://' + $authority + $path) $script:BhMaxUrl
 }
-function Format-BhLine($Visit) {
+function Format-BhLine($Visit, [string]$Upn = '') {
     $o = [ordered]@{
         ts      = $Visit.Ts
         browser = $Visit.Browser
         user    = Limit-BhText $Visit.User $script:BhMaxName
-        profile = Limit-BhText $Visit.Profile $script:BhMaxName
-        url     = ConvertTo-BhUrl $Visit.Url
-        title   = Limit-BhText $Visit.Title $script:BhMaxTitle
-        type    = $Visit.Type
     }
+    if ($Upn) { $o.upn = $Upn }
+    $o.profile = Limit-BhText $Visit.Profile $script:BhMaxName
+    $o.url = ConvertTo-BhUrl $Visit.Url
+    $o.title = Limit-BhText $Visit.Title $script:BhMaxTitle
+    $o.type = $Visit.Type
     ConvertTo-Json -InputObject ([ordered]@{ browser_history = $o }) -Compress -Depth 3
+}
+function Get-BhUpn([string]$UserDir) {
+    $sep = [char[]]@('\', '/')
+    if ($null -eq $script:BhSidOf) {
+        $script:BhSidOf = @{}
+        $pl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+        try {
+            foreach ($sid in @(& $script:BhRegKeys $pl)) {
+                if ($sid -notmatch '^S-1-[0-9]+(-[0-9]+)+$') { continue }
+                $path = [string](& $script:BhRegValue "$pl\$sid" 'ProfileImagePath')
+                if (-not $path) { continue }
+                $k = [Environment]::ExpandEnvironmentVariables($path).TrimEnd($sep)
+                $script:BhSidOf[$k] = if ($script:BhSidOf.ContainsKey($k)) { '' } else { $sid }
+            }
+        } catch { $script:BhSidOf = @{} }
+    }
+    $sid = $script:BhSidOf[$UserDir.TrimEnd($sep)]
+    if (-not $sid) { return '' }
+    if (-not $script:BhUpnOf.ContainsKey($sid)) {
+        $names = @(@(try {
+            [string](& $script:BhRegValue "HKLM:\SOFTWARE\Microsoft\IdentityStore\Cache\$sid\IdentityCache\$sid" 'UserName')
+            $lc = 'HKLM:\SOFTWARE\Microsoft\IdentityStore\LogonCache'
+            foreach ($p in @(& $script:BhRegKeys $lc)) { [string](& $script:BhRegValue "$lc\$p\Sid2Name\$sid" 'IdentityName') }
+        } catch { }) | Where-Object { $_ } | Sort-Object -Unique)
+        $n = if ($names.Count -eq 1) { [string]$names[0] } else { '' }
+        $script:BhUpnOf[$sid] = if ($n.Length -le 256 -and $n -match '^[^@\s\\/]+@[^@\s\\/]+\.[^@\s\\/]+$') { $n } else { '' }
+    }
+    $script:BhUpnOf[$sid]
 }
 function Test-BhLink($Item) { [bool]($Item.Attributes -band [IO.FileAttributes]::ReparsePoint) }
 function Get-BhDb($Dir, [string]$Name, [string]$UserDir) {
@@ -358,8 +450,8 @@ function Get-BhEpoch([string]$Kind) {
     if ($Kind -eq 'chromium') { return [DateTime]::new(1601, 1, 1, 0, 0, 0, [DateTimeKind]::Utc) }
     [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
 }
-function Get-BhNow([string]$Kind) {
-    $now = if ($script:BhNow) { $script:BhNow } else { [DateTime]::UtcNow }
+function Get-BhNow([string]$Kind, $At = $null) {
+    $now = if ($At) { $At } elseif ($script:BhNow) { $script:BhNow } else { [DateTime]::UtcNow }
     [long](($now - (Get-BhEpoch $Kind)).Ticks / 10)
 }
 function Copy-BhShared([string]$From, [string]$To, [string]$RealUserDir) {
@@ -387,6 +479,11 @@ function Get-BhStamp([string]$Db) {
     $j = 0
     if (Test-Path -LiteralPath "$Db-journal" -PathType Leaf) { $j = (Get-Item -LiteralPath "$Db-journal" -Force).Length }
     "$($m.Length)|$($m.LastWriteTimeUtc.Ticks)|$j"
+}
+function Get-BhFileStamp([string]$Db) {
+    @(foreach ($f in $Db, "$Db-wal", "$Db-journal") {
+        if (Test-Path -LiteralPath $f -PathType Leaf) { $i = Get-Item -LiteralPath $f -Force; "$($i.Length):$($i.LastWriteTimeUtc.Ticks)" } else { '-' }
+    }) -join '|'
 }
 function Get-BhHead([string]$Path) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return '' }
@@ -448,10 +545,26 @@ function Read-BhState([string]$Path) {
     try {
         $j = [IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8) | ConvertFrom-Json
         foreach ($p in $j.profiles.PSObject.Properties) { if ([string]$p.Value -match '^\d+(:\d+)?$') { $state[$p.Name] = [string]$p.Value } }
+        $r = $j.PSObject.Properties['lastRun']
+        $t = [DateTime]::MinValue
+        if ($r -and $r.Value -is [DateTime]) { if ($r.Value.Kind -eq [DateTimeKind]::Utc) { $t = $r.Value } }
+        elseif ($r) { [void][DateTime]::TryParseExact([string]$r.Value, "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'", [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]'AssumeUniversal, AdjustToUniversal', [ref]$t) }
+        $now = if ($script:BhNow) { $script:BhNow } else { [DateTime]::UtcNow }
+        if ($t -gt [DateTime]::MinValue -and $t -le $now) { $script:BhLastRun = $t }
         $r = $j.PSObject.Properties['resume']
         if ($r -and $r.Value) { $script:BhResume = [string]$r.Value }
         $r = $j.PSObject.Properties['discover']
         if ($r -and $r.Value) { $script:BhDiscoverFrom = [string]$r.Value }
+        $r = $j.PSObject.Properties['seen']
+        if ($r -and $r.Value) {
+            foreach ($s in $r.Value.PSObject.Properties) {
+                $m = [regex]::Match([string]$s.Value, '^([0-9]{1,19})\|((?:[0-9]+:[0-9]+|-)(?:\|(?:[0-9]+:[0-9]+|-)){2})$')
+                $ticks = 0L
+                if ($m.Success -and [long]::TryParse($m.Groups[1].Value, [ref]$ticks) -and $ticks -le [DateTime]::MaxValue.Ticks) {
+                    $script:BhSeen[$s.Name] = [pscustomobject]@{ At = [DateTime]::new($ticks, [DateTimeKind]::Utc); Stamp = $m.Groups[2].Value }
+                }
+            }
+        }
         $r = $j.PSObject.Properties['timeouts']
         if ($r -and $r.Value) {
             foreach ($t in $r.Value.PSObject.Properties) {
@@ -464,6 +577,8 @@ function Read-BhState([string]$Path) {
         }
     } catch {
         $script:BhStateError = "state.json unreadable, every profile starts again at now: $($_.Exception.Message)"
+        $script:BhLastRun = $null
+        $script:BhSeen = @{}
         return @{}
     }
     $state
@@ -478,6 +593,11 @@ function Write-BhLog([string]$Path, [string[]]$Lines) {
     [IO.File]::AppendAllText($Path, $text, $enc)
 }
 function Invoke-BhCollect([string]$Root, [string]$UsersRoot) {
+    if ($script:BhTaskRun) {
+        $signedIn = $true
+        try { $signedIn = [bool](& $script:BhSignedIn) } catch { }
+        if (-not $signedIn) { return @() }
+    }
     Lock-BhRoot $Root
     $lockPath = Join-Path $Root 'run.lock'
     $deadline = (Get-Date).AddMilliseconds($script:BhLockWaitMs)
@@ -495,12 +615,16 @@ function Invoke-BhCollect([string]$Root, [string]$UsersRoot) {
 function Save-BhState([string]$Path, $Profiles, $Errors, $Notes, [string]$Resume) {
     $to = [ordered]@{}
     foreach ($k in $script:BhTimeouts.Keys) { $to[$k] = "$($script:BhTimeouts[$k].Count)|$($script:BhTimeouts[$k].Stamp)" }
-    $json = ConvertTo-Json -InputObject ([ordered]@{ lastRun = [DateTime]::UtcNow.ToString('o'); errors = @($Errors); notes = @($Notes); resume = $Resume; discover = $script:BhDiscoveryNext; timeouts = $to; profiles = $Profiles }) -Depth 3
+    $seen = [ordered]@{}
+    foreach ($k in $script:BhSeen.Keys) { $seen[$k] = "$($script:BhSeen[$k].At.Ticks)|$($script:BhSeen[$k].Stamp)" }
+    $json = ConvertTo-Json -InputObject ([ordered]@{ lastRun = $script:BhRunStart.ToString('o'); errors = @($Errors); notes = @($Notes); resume = $Resume; discover = $script:BhDiscoveryNext; timeouts = $to; seen = $seen; profiles = $Profiles }) -Depth 3
     [IO.File]::WriteAllText("$Path.new", $json, (New-Object Text.UTF8Encoding($false)))
     if (Test-Path -LiteralPath $Path) { [IO.File]::Replace("$Path.new", $Path, [NullString]::Value) } else { [IO.File]::Move("$Path.new", $Path) }
 }
 function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
     $script:BhRunClock = & $script:BhNewClock
+    $script:BhRunStart = if ($script:BhNow) { $script:BhNow } else { [DateTime]::UtcNow }
+    $script:BhRunNow = $script:BhRunStart
     $script:BhTaskLeft = [double]::PositiveInfinity
     if ($script:BhTaskRun) { try {
         $age = ([DateTime]::UtcNow - (& $script:BhProcessStart).ToUniversalTime()).TotalSeconds
@@ -509,6 +633,9 @@ function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
     $script:BhDiscoveryCut = $false
     $script:BhDiscoveryNext = ''
     $script:BhDiscoverFrom = ''
+    $script:BhSidOf = $null
+    $script:BhUpnOf = @{}
+    $script:BhSeen = @{}
     $script:BhTimeouts = @{}
     $script:BhStateNotes = [Collections.Generic.List[string]]::new()
     $tmp = Join-Path $Root 'tmp'
@@ -517,6 +644,7 @@ function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
     $logPath = Join-Path $Root 'browser-history.json'
     $script:BhStateError = $null
     $script:BhResume = ''
+    $script:BhLastRun = $null
     $old = Read-BhState $statePath
     $errors = [Collections.Generic.List[string]]::new()
     $notes = [Collections.Generic.List[string]]::new()
@@ -527,13 +655,16 @@ function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
     $new = [ordered]@{}
     foreach ($k in $old.Keys) { $new[$k] = [string]$old[$k] }
     $seen = @{}
-    try { $profiles = @(Get-BhProfiles $UsersRoot $errors $script:BhDiscoverFrom) } catch { $profiles = @(); $errors.Add("profiles: $($_.Exception.Message)") }
+    $discoverFrom = $script:BhDiscoverFrom
+    $errorsBefore = $errors.Count
+    try { $profiles = @(Get-BhProfiles $UsersRoot $errors $discoverFrom) } catch { $profiles = @(); $errors.Add("profiles: $($_.Exception.Message)") }
     if ($script:BhDiscoveryCut) {
         $notes.Add("discovery ran out of its time share at $($script:BhDiscoveryNext); it starts there next run")
     }
+    if (($script:BhDiscoveryCut -or $discoverFrom.Contains('|') -or $errors.Count -gt $errorsBefore) -and $script:BhLastRun) { $script:BhRunStart = $script:BhLastRun }
     foreach ($p in $profiles) {
         $key = "$($p.Browser)|$($p.User)|$($p.Profile)"
-        if (-not $old.ContainsKey($key) -and -not $new.Contains($key)) { $new[$key] = [string](Get-BhNow $p.Kind) }
+        if (-not $old.ContainsKey($key) -and -not $new.Contains($key)) { $new[$key] = [string](Get-BhNow $p.Kind $script:BhLastRun) }
     }
     $profiles = @($profiles | Sort-Object { "$($_.Browser)|$($_.User)|$($_.Profile)" })
     $start = 0
@@ -547,23 +678,31 @@ function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
         $key = "$($p.Browser)|$($p.User)|$($p.Profile)"
         if ($seen.ContainsKey($key)) { continue }
         $seen[$key] = $true
-        if (-not $old.ContainsKey($key)) { continue }
+        if (-not $old.ContainsKey($key) -and -not $script:BhLastRun) { continue }
         $stamp = try { Get-BhStamp $p.Db } catch { '' }
         $to = $script:BhTimeouts[$key]
         if ($to -and $to.Count -ge $script:BhMaxTimeouts -and $to.Stamp -eq $stamp) {
             if ($errors.Count -lt 20) { $errors.Add("$($key): skipped, its copy ran out of time $($script:BhMaxTimeouts) runs in a row; it is read again once its history file changes") }
             continue
         }
+        $fileStamp = try { Get-BhFileStamp $p.Db } catch { '' }
+        $last = $script:BhSeen[$key]
+        if ($fileStamp -and $last -and $last.Stamp -eq $fileStamp -and $script:BhRunNow -ge $last.At -and ($script:BhRunNow - $last.At).TotalMinutes -lt $script:BhFullReadMinutes) { continue }
+        [void]$script:BhSeen.Remove($key)
         if (Test-BhOutOfTime) { $notes.Add("time budget reached at $($key); it and the profiles after it wait for the next run"); $resume = $key; break }
-        $cur = $old[$key].Split(':')
+        $cur = $new[$key].Split(':')
         [long]$mark = $cur[0]
         [long]$markId = 0
         if ($cur.Count -gt 1) { $markId = $cur[1] }
         $chunk = [Collections.Generic.List[string]]::new()
         $full = $false
+        $complete = $false
         try {
-            foreach ($v in @(Read-BhVisits $p $mark $markId $tmp)) {
-                $line = Format-BhLine $v
+            $visits = @(Read-BhVisits $p $mark $markId $tmp)
+            $complete = $visits.Count -lt $script:BhMaxRowsPerProfile
+            $upn = if ($visits.Count) { Get-BhUpn $p.UserDir } else { '' }
+            foreach ($v in $visits) {
+                $line = Format-BhLine $v $upn
                 $bytes = $enc.GetByteCount($line) + 1
                 if ($runBytes -gt 0 -and $runBytes + $bytes -gt $script:BhRunBytes) { $full = $true; break }
                 $chunk.Add($line)
@@ -586,6 +725,7 @@ function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
         [void]$script:BhTimeouts.Remove($key)
         Write-BhLog $logPath $chunk.ToArray()
         $new[$key] = "$($mark):$($markId)"
+        if ($complete -and -not $full -and $fileStamp) { $script:BhSeen[$key] = [pscustomobject]@{ At = $script:BhRunNow; Stamp = $fileStamp } }
         if ($full) { $notes.Add("output budget reached at $($key); the rest follows next run"); $resume = $key }
         Save-BhState $statePath $new $errors $notes $resume
         if ($full) { break }
@@ -628,7 +768,7 @@ function Invoke-BhUninstall([string]$Root) {
         $why = Get-BhUntrusted $Root $script:BhPrivateMask
         if (-not $why) { $why = Get-BhUntrustedChild $Root }
         if ($why) { throw "Not removing $($Root): $why" }
-        foreach ($n in 'Invoke-BrowserHistory.ps1', 'browser-history.json', 'browser-history.json.1', 'state.json', 'state.json.new', 'run.lock') {
+        foreach ($n in 'Invoke-BrowserHistory.ps1', 'browser-history.json', 'browser-history.json.1', 'state.json', 'state.json.new', 'run.lock', 'interop.dll', 'interop.sha256') {
             $p = Join-Path $Root $n
             if (Test-Path -LiteralPath $p) { [IO.File]::Delete($p) }
         }
@@ -641,13 +781,19 @@ function Invoke-BhUninstall([string]$Root) {
     }
     $olds
 }
+function Enter-BhRoot([string]$Dir) {
+    Lock-BhRoot $Dir
+    $env:TEMP = $env:TMP = Join-Path $Dir 'tmp'
+    if (-not (Test-Path -LiteralPath $env:TEMP)) { New-Item -ItemType Directory -Path $env:TEMP | Out-Null }
+    Initialize-BhSqlite -Cache $Dir
+}
 if ($env:RELIAN_DEPLOY_TEST -eq '1') {
     return
 }
 try {
     switch ($Action) {
         'Install' {
-            Initialize-BhSqlite
+            Enter-BhRoot $Root
             foreach ($e in @(Invoke-BhInstall $Root $UsersRoot)) { Write-Output "first run: $e" }
             Write-Output 'Relian browser history installed'
             exit 0
@@ -658,10 +804,7 @@ try {
             exit 0
         }
         'Collect' {
-            Lock-BhRoot $Root
-            $env:TEMP = $env:TMP = Join-Path $Root 'tmp'
-            if (-not (Test-Path -LiteralPath $env:TEMP)) { New-Item -ItemType Directory -Path $env:TEMP | Out-Null }
-            Initialize-BhSqlite
+            Enter-BhRoot $Root
             $script:BhTaskRun = $true
             $errors = @(Invoke-BhCollect $Root $UsersRoot)
             if ($errors.Count) { [Console]::Error.WriteLine(($errors -join "`n")); exit 1 }
