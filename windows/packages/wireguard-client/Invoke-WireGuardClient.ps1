@@ -22,7 +22,8 @@ param(
     [string]$MapKey = '',
     [string]$LegacyPattern = '',
     [string]$TrustedGateways = '',
-    [string]$TrustedGatewayMacs = ''
+    [string]$TrustedGatewayMacs = '',
+    [string]$DnsServers = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -33,7 +34,7 @@ $script:TenantFields = [ordered]@{
     TunnelName = 'tunnel'; Endpoint = 'endpoint'; ServerPublicKey = 'serverPublicKey'; AllowedIPs = 'allowedIPs'
     NrptNamespaces = 'nrptNamespaces'; NrptServers = 'nrptServers'; PersistentKeepalive = 'persistentKeepalive'
     MapUrl = 'mapUrl'; MapKey = 'mapKey'; LegacyPattern = 'legacyPattern'; DisableGsaPrivateAccess = 'disableGsaPrivateAccess'
-    TrustedGateways = 'trustedGateways'; TrustedGatewayMacs = 'trustedGatewayMacs'
+    TrustedGateways = 'trustedGateways'; TrustedGatewayMacs = 'trustedGatewayMacs'; DnsServers = 'dnsServers'
 }
 $script:StagedFiles = @('Invoke-WireGuardClient.ps1', 'Detect-WireGuardTunnel.ps1', 'Remediate-WireGuardTunnel.ps1', 'Invoke-WireGuardNetworkGuard.ps1')
 function Write-WgcError {
@@ -150,7 +151,7 @@ function Get-WgcSettingsErrors {
 function Get-WgcPrepareErrors {
     param($Settings)
     $errors = [System.Collections.Generic.List[string]]::new()
-    $optional = @('NrptNamespaces', 'NrptServers', 'LegacyPattern')
+    $optional = @('NrptNamespaces', 'NrptServers', 'LegacyPattern', 'DnsServers')
     foreach ($name in @($script:TenantFields.Keys)) {
         $value = [string]$Settings.$name
         if (Test-WgcUnreplaced -Value $value) {
@@ -167,6 +168,9 @@ function Get-WgcPrepareErrors {
     if (-not (Test-WgcMapKey -Xml $Settings.MapKey)) { $errors.Add('MapKey must be an RSA public key in .NET XML form') }
     foreach ($g in @(ConvertTo-WgcList -Text $Settings.TrustedGateways)) {
         if (-not (Test-WgcIpv4 -Ip $g)) { $errors.Add("TrustedGateways entry $g is not an IPv4 address") }
+    }
+    foreach ($d in @(ConvertTo-WgcList -Text $Settings.DnsServers)) {
+        if (-not (Test-WgcIpv4 -Ip $d)) { $errors.Add("DnsServers entry $d is not an IPv4 address") }
     }
     foreach ($m in @(ConvertTo-WgcList -Text $Settings.TrustedGatewayMacs)) {
         if ($m -cnotmatch '^[0-9A-Fa-f]{2}([:-][0-9A-Fa-f]{2}){5}$') { $errors.Add("TrustedGatewayMacs entry $m is not a MAC address") }
@@ -200,7 +204,7 @@ function Get-WgcSha256Hex {
     param([string]$Text)
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
-        return (($sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($Text)) | ForEach-Object { $_.ToString('x2') }) -join '')
+        return (($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Text)) | ForEach-Object { $_.ToString('x2') }) -join '')
     } finally {
         $sha.Dispose()
     }
@@ -209,9 +213,13 @@ function Test-WgcJsonInt {
     param($Value)
     return $Value -is [int] -or $Value -is [long]
 }
+function New-WgcMapResult {
+    param([string]$State, $Serial = $null)
+    return [pscustomobject]@{ State = $State; Address = $null; Serial = $Serial; HasSettings = $false; Settings = $null; FetchedAt = [int64]0 }
+}
 function Get-WgcMapEntry {
     param([string]$MapText, [string]$MapKey, [string]$Tunnel, [int64]$LastSerial, [AllowEmptyString()][string]$PublicKey)
-    $invalid = [pscustomobject]@{ State = 'invalid'; Address = $null; Serial = $null }
+    $invalid = New-WgcMapResult -State 'invalid'
     try {
         $outer = $MapText | ConvertFrom-Json
         $payload = [Convert]::FromBase64String([string]$outer.payload)
@@ -233,7 +241,12 @@ function Get-WgcMapEntry {
         if (-not (Test-WgcJsonInt $doc.v) -or $doc.v -ne 1 -or [string]$doc.tunnel -cne $Tunnel -or -not (Test-WgcJsonInt $doc.serial) -or $doc.serial -lt $LastSerial) {
             return $invalid
         }
-        $result = [pscustomobject]@{ State = 'none'; Address = $null; Serial = [int64]$doc.serial }
+        $result = New-WgcMapResult -State 'none' -Serial ([int64]$doc.serial)
+        $sp = $doc.PSObject.Properties['settings']
+        if ($null -ne $sp) {
+            $result.HasSettings = $true
+            $result.Settings = ConvertTo-WgcLive -Value $sp.Value
+        }
         if ([string]::IsNullOrEmpty($PublicKey) -or $null -eq $doc.entries) {
             return $result
         }
@@ -257,6 +270,81 @@ function Get-WgcMapEntry {
     } catch {
         return $invalid
     }
+}
+$script:LiveNames = @('Endpoint', 'AllowedIPs', 'NrptNamespaces', 'NrptServers')
+$script:PrivateRanges = @('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16')
+function ConvertTo-WgcLive {
+    param($Value)
+    if ($Value -isnot [Management.Automation.PSCustomObject]) {
+        return $null
+    }
+    $names = @($Value.PSObject.Properties | ForEach-Object { $_.Name })
+    if ($names.Count -ne $script:LiveNames.Count) {
+        return $null
+    }
+    $live = [ordered]@{}
+    foreach ($n in $script:LiveNames) {
+        if ($names -cnotcontains $n -or $Value.$n -isnot [string]) {
+            return $null
+        }
+        $live[$n] = $Value.$n
+    }
+    return $live
+}
+function Get-WgcLiveFingerprint {
+    param($Live)
+    return (Get-WgcSha256Hex -Text ((@($script:LiveNames | ForEach-Object { "$_=$($Live[$_])" })) -join "`n"))
+}
+function Get-WgcIpValue {
+    param([string]$Ip)
+    $v = [double]0
+    foreach ($p in $Ip.Split('.')) { $v = $v * 256 + [int]$p }
+    return $v
+}
+function Test-WgcCidrInside {
+    param([string]$Inner, [string]$Outer)
+    $i = $Inner.Split('/')
+    $o = $Outer.Split('/')
+    if ([int]$i[1] -lt [int]$o[1]) {
+        return $false
+    }
+    $size = [math]::Pow(2, 32 - [int]$o[1])
+    return [math]::Floor((Get-WgcIpValue $i[0]) / $size) -eq [math]::Floor((Get-WgcIpValue $o[0]) / $size)
+}
+function Get-WgcLiveErrors {
+    param($Live, $Anchors)
+    $s = $Anchors.PSObject.Copy()
+    foreach ($n in $script:LiveNames) { $s.$n = [string]$Live[$n] }
+    $errors = Get-WgcSettingsErrors -Settings $s -NoAddress
+    $allowed = @(ConvertTo-WgcList -Text $s.AllowedIPs | Where-Object { Test-WgcIpv4Cidr -Cidr $_ })
+    if (@(ConvertTo-WgcList -Text $s.AllowedIPs).Count -gt 64) { $errors.Add('AllowedIPs has over 64 entries') }
+    foreach ($a in $allowed) {
+        if (@($script:PrivateRanges | Where-Object { Test-WgcCidrInside -Inner $a -Outer $_ }).Count -eq 0) {
+            $errors.Add("AllowedIPs entry $a is not private")
+        }
+    }
+    $dns = @(ConvertTo-WgcList -Text ([string]$Anchors.DnsServers))
+    foreach ($server in @(ConvertTo-WgcList -Text $s.NrptServers | Where-Object { Test-WgcIpv4 -Ip $_ })) {
+        if ($dns -cnotcontains $server) { $errors.Add("NRPT server $server is not in DnsServers") }
+        if (@($allowed | Where-Object { Test-WgcCidrInside -Inner "$server/32" -Outer $_ }).Count -eq 0) { $errors.Add("NRPT server $server is not routed") }
+    }
+    $namespaces = @(ConvertTo-WgcList -Text $s.NrptNamespaces)
+    if ($namespaces.Count -gt 32) { $errors.Add('NrptNamespaces has over 32 entries') }
+    $hosts = @()
+    $u = $null
+    if ([Uri]::TryCreate([string]$Anchors.MapUrl, [UriKind]::Absolute, [ref]$u)) { $hosts += $u.Host.TrimEnd('.').ToLowerInvariant() }
+    $endpointHost = ($s.Endpoint -split ':')[0].TrimEnd('.').ToLowerInvariant()
+    $hosts += $endpointHost
+    foreach ($ns in $namespaces) {
+        $suffix = $ns.Trim('.').ToLowerInvariant()
+        foreach ($h in $hosts) {
+            if ($h -ceq $suffix -or $h.EndsWith('.' + $suffix)) { $errors.Add("NRPT namespace $ns covers $h") }
+        }
+    }
+    if ((Test-WgcIpv4 -Ip $endpointHost) -and @($allowed | Where-Object { Test-WgcCidrInside -Inner "$endpointHost/32" -Outer $_ }).Count -gt 0) {
+        $errors.Add('Endpoint is inside AllowedIPs')
+    }
+    return ,$errors
 }
 function Get-WgcConfigText {
     param([string]$PrivateKey, $Settings)
@@ -519,7 +607,7 @@ $script:GetLatestHandshake = {
         $text = & $script:InvokeWg -Arguments @('show', $TunnelName, 'latest-handshakes')
         $epoch = [int64](($text -split '\s+')[-1])
         if ($epoch -le 0) { return $null }
-        return [int64]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $epoch)
+        return [int64]((& $script:GetNow) - $epoch)
     } catch {
         return $null
     }
@@ -573,6 +661,16 @@ $script:FetchMap = {
     } finally {
         $response.Dispose()
     }
+}
+$script:GetNow = { [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+$script:TestNetworkUp = {
+    foreach ($nic in @([Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces())) {
+        if ($nic.OperationalStatus -ne [Net.NetworkInformation.OperationalStatus]::Up -or @('Loopback', 'Tunnel') -contains [string]$nic.NetworkInterfaceType) { continue }
+        foreach ($g in @($nic.GetIPProperties().GatewayAddresses)) {
+            if ($g.Address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork -and -not $g.Address.Equals([Net.IPAddress]::Any)) { return $true }
+        }
+    }
+    return $false
 }
 $script:RetryDelay = {
     param($Seconds)
@@ -698,7 +796,7 @@ function Remove-WgcLegacyTunnels {
 function Get-WgcMapState {
     param($Settings, [AllowEmptyString()][string]$PublicKey)
     if (-not (Test-WgcMapUrl -Url $Settings.MapUrl) -or -not (Test-WgcMapKey -Xml $Settings.MapKey)) {
-        return [pscustomobject]@{ State = 'invalid'; Address = $null; Serial = $null }
+        return (New-WgcMapResult -State 'invalid')
     }
     $text = $null
     $delays = @(5, 20)
@@ -707,7 +805,7 @@ function Get-WgcMapState {
             $text = [string](& $script:FetchMap -Url $Settings.MapUrl)
         } catch {
             if ($attempt -ge 3 -or -not (Test-WgcDownloadIsTransient -Exception $_.Exception)) {
-                return [pscustomobject]@{ State = 'unavailable'; Address = $null; Serial = $null }
+                return (New-WgcMapResult -State 'unavailable')
             }
             [void](& $script:RetryDelay -Seconds $delays[$attempt - 1])
         }
@@ -719,7 +817,154 @@ function Get-WgcMapState {
     if ($entry.State -cne 'invalid' -and $entry.Serial -gt $last) {
         & $script:WriteConfig -Path $serialPath -Text ([string]$entry.Serial)
     }
+    if ($entry.State -cne 'invalid') {
+        $fetchedPath = [IO.Path]::Combine((Get-WgcConfigRoot), 'map-fetched.txt')
+        $parts = @(([string](& $script:ReadConfig -Path $fetchedPath)).Trim() -split ' ')
+        $at = [int64]0
+        if ($parts.Count -ne 2 -or $parts[0] -cne [string]$entry.Serial -or -not [int64]::TryParse($parts[1], [ref]$at)) {
+            $at = [int64](& $script:GetNow)
+            & $script:WriteConfig -Path $fetchedPath -Text "$($entry.Serial) $at"
+        }
+        $entry.FetchedAt = $at
+    }
     return $entry
+}
+function Get-WgcField {
+    param($Doc, [string]$Name)
+    $p = $Doc.PSObject.Properties[$Name]
+    if ($null -eq $p) { return $null }
+    return $p.Value
+}
+function ConvertTo-WgcInt64 {
+    param($Value)
+    if (Test-WgcJsonInt $Value) { return [int64]$Value }
+    return [int64]0
+}
+function New-WgcLiveCandidate {
+    param([string]$Source, $Live, $Serial = 0, $FetchedAt = 0, $AppliedAt = 0, $ArmedAt = 0)
+    return [pscustomobject]@{
+        Source = $Source; Live = $Live; Fp = (Get-WgcLiveFingerprint -Live $Live); Serial = (ConvertTo-WgcInt64 $Serial)
+        FetchedAt = (ConvertTo-WgcInt64 $FetchedAt); AppliedAt = (ConvertTo-WgcInt64 $AppliedAt); ArmedAt = (ConvertTo-WgcInt64 $ArmedAt)
+    }
+}
+function Read-WgcLiveFile {
+    param([string]$Path, [string]$Source)
+    $text = [string](& $script:ReadConfig -Path $Path)
+    if ($text.Trim() -eq '') { return $null }
+    try {
+        $doc = $text | ConvertFrom-Json
+        $live = ConvertTo-WgcLive -Value (Get-WgcField $doc 'settings')
+        if ($null -eq $live) { return $null }
+        return (New-WgcLiveCandidate -Source $Source -Live $live -Serial (Get-WgcField $doc 'serial') -FetchedAt (Get-WgcField $doc 'fetchedAt') -AppliedAt (Get-WgcField $doc 'appliedAt') -ArmedAt (Get-WgcField $doc 'armedAt'))
+    } catch {
+        return $null
+    }
+}
+function Write-WgcLiveFile {
+    param([string]$Path, $Candidate, [switch]$Applied)
+    $doc = [ordered]@{ fp = $Candidate.Fp; serial = $Candidate.Serial; fetchedAt = $Candidate.FetchedAt }
+    if ($Applied) {
+        $doc.appliedAt = $Candidate.AppliedAt
+        $doc.armedAt = if ($Candidate.ArmedAt -gt 0) { $Candidate.ArmedAt } else { $null }
+    }
+    $doc.settings = $Candidate.Live
+    & $script:WriteConfig -Path $Path -Text ($doc | ConvertTo-Json -Compress -Depth 3)
+}
+function Read-WgcRejected {
+    param([string]$Path, [int64]$Now)
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($line in (([string](& $script:ReadConfig -Path $Path)) -split '\r?\n')) {
+        $p = @($line.Trim() -split ' ')
+        $at = [int64]0
+        $serial = [int64]0
+        if ($p.Count -eq 3 -and $p[0] -cmatch '^[0-9a-f]{64}$' -and [int64]::TryParse($p[1], [ref]$at) -and [int64]::TryParse($p[2], [ref]$serial) -and $Now - $at -lt 86400) {
+            $list.Add([pscustomobject]@{ Fp = $p[0]; At = $at; Serial = $serial })
+        }
+    }
+    return ,$list
+}
+function Get-WgcLiveContext {
+    param($Settings, $Entry)
+    $folder = Get-WgcConfigRoot
+    $now = [int64](& $script:GetNow)
+    $tenantLive = [ordered]@{}
+    foreach ($n in $script:LiveNames) { $tenantLive[$n] = [string]$Settings.$n }
+    $tenant = New-WgcLiveCandidate -Source 'tenant' -Live $tenantLive
+    $applied = Read-WgcLiveFile -Path ([IO.Path]::Combine($folder, 'settings-applied.json')) -Source 'applied'
+    $good = Read-WgcLiveFile -Path ([IO.Path]::Combine($folder, 'settings-good.json')) -Source 'good'
+    $rejected = Read-WgcRejected -Path ([IO.Path]::Combine($folder, 'settings-rejected.txt')) -Now $now
+    $map = $null
+    $mapErrors = @()
+    if ($null -ne $Entry -and $Entry.HasSettings) {
+        if ($null -eq $Entry.Settings) {
+            $mapErrors = @('must be exactly Endpoint, AllowedIPs, NrptNamespaces and NrptServers, each a string')
+        } else {
+            $c = New-WgcLiveCandidate -Source 'map' -Live $Entry.Settings -Serial $Entry.Serial -FetchedAt $Entry.FetchedAt
+            $mapErrors = Get-WgcLiveErrors -Live $c.Live -Anchors $Settings
+            if ($mapErrors.Count -eq 0) { $map = $c }
+        }
+    }
+    $recent = @($rejected | ForEach-Object { $_.Fp })
+    $selected = $tenant
+    foreach ($c in @($map, $applied, $good)) {
+        if ($null -eq $c -or $recent -ccontains $c.Fp -or (Get-WgcLiveErrors -Live $c.Live -Anchors $Settings).Count -gt 0) {
+            continue
+        }
+        $selected = $c
+        break
+    }
+    $current = if ($null -ne $applied) { $applied } else { $tenant }
+    return [pscustomobject]@{
+        Folder = $folder; Now = $now; Tenant = $tenant; Applied = $applied; Current = $current; Good = $good
+        Rejected = $rejected; Map = $map; MapErrors = $mapErrors; Selected = $selected
+    }
+}
+function Save-WgcApplied {
+    param($Context)
+    $c = $Context.Selected.PSObject.Copy()
+    $a = $Context.Applied
+    if ($null -ne $a -and $a.Fp -ceq $c.Fp) {
+        if ($c.Serial -le $a.Serial) { return }
+        $c.AppliedAt = $a.AppliedAt
+        $c.ArmedAt = $a.ArmedAt
+    } else {
+        $c.AppliedAt = $Context.Now
+        $c.ArmedAt = 0
+    }
+    Write-WgcLiveFile -Path ([IO.Path]::Combine($Context.Folder, 'settings-applied.json')) -Candidate $c -Applied
+}
+function Invoke-WgcSelfHeal {
+    param($Context, [string]$TunnelName, [bool]$OffLan)
+    $a = $Context.Applied
+    if ($null -eq $a -or -not $OffLan -or -not (& $script:TestNetworkUp)) { return $false }
+    $isGood = $null -ne $Context.Good -and $Context.Good.Fp -ceq $a.Fp
+    if (($isGood -and $Context.Good.Serial -ge $a.Serial) -or @($Context.Rejected | ForEach-Object { $_.Fp }) -ccontains $a.Fp) { return $false }
+    $start = $Context.Now
+    $appliedPath = [IO.Path]::Combine($Context.Folder, 'settings-applied.json')
+    if ($a.ArmedAt -le 0) {
+        $a.ArmedAt = $start
+        Write-WgcLiveFile -Path $appliedPath -Candidate $a -Applied
+    }
+    $since = [math]::Max($a.ArmedAt, $a.FetchedAt)
+    $canReject = -not $isGood -and $a.Fp -cne $Context.Tenant.Fp
+    while ($true) {
+        $now = [int64](& $script:GetNow)
+        $age = & $script:GetLatestHandshake -TunnelName $TunnelName
+        if ($null -ne $age -and $now - [int64]$age -gt $since) {
+            Write-WgcLiveFile -Path ([IO.Path]::Combine($Context.Folder, 'settings-good.json')) -Candidate $a
+            return $false
+        }
+        if (-not $canReject -or -not (& $script:TestNetworkUp)) { return $false }
+        $svc = & $script:GetService -Name ('WireGuardTunnel$' + $TunnelName)
+        if ($null -eq $svc -or $svc.Status -cne 'Running') { return $false }
+        if ($now - $start -ge 180) {
+            $lines = @($Context.Rejected | ForEach-Object { "$($_.Fp) $($_.At) $($_.Serial)" }) + "$($a.Fp) $now $($a.Serial)"
+            & $script:WriteConfig -Path ([IO.Path]::Combine($Context.Folder, 'settings-rejected.txt')) -Text ($lines -join "`n")
+            return $true
+        }
+        [void](& $script:RetryDelay -Seconds 10)
+        if ([int64](& $script:GetNow) - $now -gt 40) { return $false }
+    }
 }
 function Get-WgcPublicKey {
     param([AllowEmptyString()][string]$PrivateKey)
@@ -729,17 +974,23 @@ function Get-WgcPublicKey {
     return [string](& $script:InvokeWg -Arguments @('pubkey') -StdIn $PrivateKey)
 }
 function Get-WgcReportExitCode {
-    param($Report, $Entry)
+    param($Report, $Entry, [string]$SelectedFp = '', [bool]$NrptDrift = $false)
     if (@('revoked', 'rotate') -ccontains $Report.mapState) {
         return 1
     }
     if ($Report.mapState -cne 'active') {
+        if ($Report.mapState -ceq 'unavailable' -and $Report.service -cne 'Absent' -and $SelectedFp -ne '' -and $Report.settingsFp -cne $SelectedFp) {
+            return 1
+        }
         return 0
     }
     if ($Report.service -ceq 'Absent' -or $Report.address -cne $Entry.Address) {
         return 1
     }
     if (@($Report.legacyTunnels).Count -gt 0 -and $null -ne $Report.handshakeAge -and $Report.handshakeAge -lt 180) {
+        return 1
+    }
+    if (($SelectedFp -ne '' -and $Report.settingsFp -cne $SelectedFp) -or $NrptDrift) {
         return 1
     }
     return 0
@@ -753,9 +1004,12 @@ function Invoke-WgcReport {
     param($Settings)
     $report = [ordered]@{
         v = 1; tunnel = $Settings.TunnelName; publicKey = $null; address = $null; service = 'Absent'; handshakeAge = $null
-        wgVersion = $null; onOfficeLan = $null; legacyTunnels = @(); mapState = 'none'; errors = @()
+        wgVersion = $null; onOfficeLan = $null; legacyTunnels = @(); mapState = 'none'
+        mapSerial = $null; settingsFp = $null; settingsGood = $null; settingsWant = $null; settingsRejected = $null; errors = @()
     }
     $entry = $null
+    $live = $null
+    $nrptDrift = $false
     try {
         $folder = Get-WgcConfigRoot
         $report.wgVersion = Limit-WgcText -Text ([string](& $script:GetInstalledVersion)) -Max 32
@@ -784,11 +1038,31 @@ function Invoke-WgcReport {
         $report.legacyTunnels = @(Get-WgcLegacyTunnels -Settings $Settings | Select-Object -First 20 | ForEach-Object { Limit-WgcText -Text ([string]$_.Name) -Max 40 })
         $entry = Get-WgcMapState -Settings $Settings -PublicKey ([string]$report.publicKey)
         $report.mapState = $entry.State
+        $report.mapSerial = $entry.Serial
+        $live = Get-WgcLiveContext -Settings $Settings -Entry $entry
+        if ($entry.State -ceq 'active' -and $report.service -cne 'Absent' -and $live.Selected.Fp -ceq $live.Current.Fp) {
+            Save-WgcApplied -Context $live
+        }
+        if ($report.service -ceq 'Running') {
+            [void](Invoke-WgcSelfHeal -Context (Get-WgcLiveContext -Settings $Settings -Entry $entry) -TunnelName $Settings.TunnelName -OffLan ($report.onOfficeLan -eq $false))
+        }
+        $live = Get-WgcLiveContext -Settings $Settings -Entry $entry
+        foreach ($e in $live.MapErrors) { Write-WgcError "map settings: $e" }
+        if ($entry.State -ceq 'active' -and $report.service -cne 'Absent') {
+            $plan = Get-WgcNrptPlan -Existing @(& $script:GetNrptRules) -Namespaces @(ConvertTo-WgcList -Text $live.Selected.Live.NrptNamespaces) -Servers @(ConvertTo-WgcList -Text $live.Selected.Live.NrptServers) -Tag ($script:NrptTagPrefix + $Settings.TunnelName)
+            $nrptDrift = (@($plan.Remove).Count + @($plan.Add).Count) -gt 0
+        }
+        $report.settingsFp = $live.Current.Fp
+        if ($null -ne $live.Good) { $report.settingsGood = [ordered]@{ fp = $live.Good.Fp; serial = $live.Good.Serial } }
+        if ($null -ne $live.Map) { $report.settingsWant = $live.Map.Fp }
+        $last = @($live.Rejected | Sort-Object -Property At | Select-Object -Last 1)
+        if ($last.Count -gt 0) { $report.settingsRejected = [ordered]@{ fp = $last[0].Fp; serial = $last[0].Serial } }
     } catch {
         Write-WgcError 'report failed'
     }
     $report.errors = @($script:WgcErrors | Select-Object -First 4 | ForEach-Object { Limit-WgcText -Text $_ -Max 120 })
-    return [pscustomobject]@{ ExitCode = (Get-WgcReportExitCode -Report $report -Entry $entry); Report = $report }
+    $selectedFp = if ($null -ne $live) { $live.Selected.Fp } else { '' }
+    return [pscustomobject]@{ ExitCode = (Get-WgcReportExitCode -Report $report -Entry $entry -SelectedFp $selectedFp -NrptDrift $nrptDrift); Report = $report }
 }
 function Find-WgcPackageFile {
     param([string]$Name)
@@ -835,6 +1109,7 @@ function Invoke-WireGuardClientAction {
         nrptNamespaces = @(); gsaHivesChanged = 0; legacyRemoved = @(); mapState = $null; errors = $script:WgcErrors
     }
     $result = { param($Code) [pscustomobject]@{ ExitCode = [int]$Code; Report = $report } }
+    $live = $null
     $applicable = Get-WgcApplicablePin -Pins $Pins -Arch ([string](& $script:GetArch))
     if ([string]::IsNullOrWhiteSpace($PinVersion) -or [string]::IsNullOrWhiteSpace($applicable.Sha256)) {
         return (& $result 0)
@@ -880,13 +1155,26 @@ function Invoke-WireGuardClientAction {
         switch -CaseSensitive ($entry.State) {
             'active' {
                 $Action = 'Install'
-                $Settings = $Settings.PSObject.Copy()
-                $Settings.Address = $entry.Address
-                $report.address = $entry.Address
+                $live = Get-WgcLiveContext -Settings $Settings -Entry $entry
+                $address = $entry.Address
+            }
+            'unavailable' {
+                $live = Get-WgcLiveContext -Settings $Settings -Entry $entry
+                $address = Get-WgcAddressFromConfig -Text ([string](& $script:ReadConfig -Path $configPath))
+                if ($null -eq (& $script:GetService -Name $serviceName) -or -not (Test-WgcIpv4Cidr -Cidr $address) -or $live.Selected.Fp -ceq $live.Current.Fp) {
+                    return (& $result 0)
+                }
+                $Action = 'Install'
             }
             'revoked' { $Action = 'Revoke' }
             'rotate' { $Action = 'Rotate' }
             default { return (& $result 0) }
+        }
+        if ($Action -ceq 'Install') {
+            $Settings = $Settings.PSObject.Copy()
+            $Settings.Address = $address
+            foreach ($n in $script:LiveNames) { $Settings.$n = $live.Selected.Live[$n] }
+            $report.address = $address
         }
     }
     if ($Action -ceq 'Uninstall') {
@@ -910,7 +1198,7 @@ function Invoke-WireGuardClientAction {
                     return (& $result 1)
                 }
             }
-            foreach ($path in @($binPath, $tenantPath, [IO.Path]::Combine($folder, 'map-serial.txt'))) { & $script:RemoveFile -Path $path }
+            foreach ($name in @('bin', 'tenant.json', 'map-serial.txt', 'map-fetched.txt', 'settings-applied.json', 'settings-good.json', 'settings-rejected.txt')) { & $script:RemoveFile -Path ([IO.Path]::Combine($folder, $name)) }
         }
         return (& $result 0)
     }
@@ -928,6 +1216,7 @@ function Invoke-WireGuardClientAction {
         }
         & $script:RemoveFile -Path $configPath
         & $script:RemoveFile -Path $keyPath
+        & $script:RemoveFile -Path ([IO.Path]::Combine($folder, 'settings-applied.json'))
         & $script:EnsureSecureFolder -Path $folder
         $key = Get-WgcDeviceKey -KeyPath $keyPath -ConfigText ''
         if ($key -eq '') { return (& $result 1) }
@@ -999,6 +1288,9 @@ function Invoke-WireGuardClientAction {
         & $script:RestartService -Name $serviceName
     }
     $report.service = & $script:GetService -Name $serviceName
+    if ($null -ne $live) {
+        Save-WgcApplied -Context $live
+    }
     $namespaces = @(ConvertTo-WgcList -Text $Settings.NrptNamespaces)
     $servers = @(ConvertTo-WgcList -Text $Settings.NrptServers)
     $plan = Get-WgcNrptPlan -Existing @(& $script:GetNrptRules) -Namespaces $namespaces -Servers $servers -Tag $tag
@@ -1033,7 +1325,7 @@ $settings = [pscustomobject]@{
     TunnelName = $TunnelName; Address = $Address; ServerPublicKey = $ServerPublicKey; Endpoint = $Endpoint
     AllowedIPs = $AllowedIPs; PersistentKeepalive = $PersistentKeepalive; NrptNamespaces = $NrptNamespaces
     NrptServers = $NrptServers; DisableGsaPrivateAccess = $DisableGsaPrivateAccess; MapUrl = $MapUrl; MapKey = $MapKey
-    LegacyPattern = $LegacyPattern; TrustedGateways = $TrustedGateways; TrustedGatewayMacs = $TrustedGatewayMacs
+    LegacyPattern = $LegacyPattern; TrustedGateways = $TrustedGateways; TrustedGatewayMacs = $TrustedGatewayMacs; DnsServers = $DnsServers
 }
 if ($TunnelName -eq '' -and $runAction -cne 'Prepare') {
     $fromTenant = ConvertFrom-WgcTenantJson -Text ([string](& $script:ReadConfig -Path ([IO.Path]::Combine((Get-WgcConfigRoot), 'tenant.json')))) -Address $Address
