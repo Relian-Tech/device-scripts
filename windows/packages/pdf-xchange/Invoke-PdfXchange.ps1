@@ -5,6 +5,7 @@ param(
     [string]$PinVersion,
     [string]$InstallerUrl = 'https://downloads.pdf-xchange.com/11.1.2.0/ProV11.x64.msi',
     [string]$InstallerSha256 = '1d6b02f35cd50c65029dbc780f1755f2a72700805faa553097784d77c5de3fb1',
+    [string]$InstallerPath = '',
     [string]$CancelPath = '',
     [string]$MarkerRoot = ''
 )
@@ -32,6 +33,23 @@ function Convert-PdfXchangeVersionText {
 function Convert-PdfXchangeComparableVersion {
     param([version]$Version)
     return [version](Format-PdfXchangeVersion -Version $Version)
+}
+function Test-PdfXchangeFullyQualifiedPath {
+    param([string]$Path)
+    return $Path -match '^([A-Za-z]:[\\/]|\\\\[^\\/]+[\\/][^\\/]+)'
+}
+function Resolve-PdfXchangeInstallerPath {
+    param([string]$Path, [string]$Base)
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        return $null
+    }
+    if (Test-PdfXchangeFullyQualifiedPath -Path $Path) {
+        return [System.IO.Path]::GetFullPath($Path)
+    }
+    if ($Path -match '^([\\/]|[A-Za-z]:)') {
+        return $null
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path $Base $Path))
 }
 function New-PdfXchangePlan {
     param(
@@ -722,15 +740,65 @@ $script:InvokeXcVault = {
     }
     return [int]$process.ExitCode
 }
-$script:ProtectPdfXchangeKeyDirectory = {
-    param($Path)
+$script:NewPdfXchangeAdminAcl = {
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
     $acl.SetOwner([System.Security.Principal.SecurityIdentifier]'S-1-5-32-544')
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) {
         $acl.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new([System.Security.Principal.SecurityIdentifier]$sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
     }
-    Set-Acl -LiteralPath $Path -AclObject $acl
+    return $acl
+}
+$script:CreatePdfXchangeDirectory = {
+    param($Path, $Acl)
+    $directory = [System.IO.DirectoryInfo]::new($Path)
+    if ($PSVersionTable.PSEdition -eq 'Core') {
+        [System.IO.FileSystemAclExtensions]::Create($directory, $Acl)
+    } else {
+        $directory.Create($Acl)
+    }
+}
+$script:GetPdfXchangeParentAcl = {
+    param($Path)
+    $sidType = [System.Security.Principal.SecurityIdentifier]
+    $acl = Get-Acl -LiteralPath $Path
+    $rules = foreach ($rule in $acl.GetAccessRules($true, $true, $sidType)) {
+        [pscustomobject]@{
+            Sid         = $rule.IdentityReference.Value
+            Rights      = [long][int]$rule.FileSystemRights
+            Type        = [string]$rule.AccessControlType
+            InheritOnly = [bool]($rule.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::InheritOnly)
+        }
+    }
+    return [pscustomobject]@{ Owner = $acl.GetOwner($sidType).Value; Rules = @($rules) }
+}
+function Test-PdfXchangeAdminOnlyAcl {
+    param($Acl)
+    $admins = @('S-1-5-18', 'S-1-5-32-544')
+    if ($null -eq $Acl -or $admins -notcontains [string]$Acl.Owner) {
+        return $false
+    }
+    foreach ($rule in @($Acl.Rules)) {
+        if ([string]$rule.Type -ne 'Allow' -or [bool]$rule.InheritOnly -or $admins -contains [string]$rule.Sid) {
+            continue
+        }
+        if (([long]$rule.Rights -band 0x100D0040) -ne 0) {
+            return $false
+        }
+    }
+    return $true
+}
+function New-PdfXchangeRestrictedDirectory {
+    param([string]$Path)
+    if (Test-Path -LiteralPath $Path) {
+        throw 'directory already exists'
+    }
+    $parent = Split-Path -Parent $Path
+    if (-not (Test-PdfXchangeAdminOnlyAcl -Acl (& $script:GetPdfXchangeParentAcl -Path $parent))) {
+        throw "$parent is not limited to SYSTEM and Administrators"
+    }
+    $acl = & $script:NewPdfXchangeAdminAcl
+    & $script:CreatePdfXchangeDirectory -Path $Path -Acl $acl
 }
 $script:SetPdfXchangePolicy = {
     foreach ($item in @(
@@ -752,18 +820,24 @@ function Invoke-PdfXchangeAction {
         [string]$InstallerSha256,
         [string]$CancelPath,
         [string]$MarkerRoot,
+        [string]$InstallerPath = '',
         [string]$KeyFileText = '',
         [string]$KeyDataText = '',
         [string]$OrganizationText = '',
         [string]$UserMailText = ''
     )
-    if ([string]::IsNullOrWhiteSpace($InstallerSha256)) {
+    $localInstaller = -not [string]::IsNullOrWhiteSpace($InstallerPath)
+    if ([string]::IsNullOrWhiteSpace($InstallerSha256) -and -not $localInstaller) {
         return 0
     }
     if ([string]::IsNullOrWhiteSpace($PinVersion)) {
         return 0
     }
-    if (-not (Test-PdfXchangePinHash -Sha256 $InstallerSha256)) {
+    $hashToCheck = $InstallerSha256
+    if ($localInstaller -and $null -ne $hashToCheck) {
+        $hashToCheck = $hashToCheck.ToLowerInvariant()
+    }
+    if ($null -eq $hashToCheck -or -not (Test-PdfXchangePinHash -Sha256 $hashToCheck)) {
         Add-PdfXchangeError -Message 'invalid hash for installer'
         return 1
     }
@@ -811,14 +885,36 @@ function Invoke-PdfXchangeAction {
     }
     $cache = ''
     $keyDir = ''
+    $stageDir = ''
     try {
         if ($plan.RunInstaller -in @('install', 'repair')) {
             $cache = Join-Path ([System.IO.Path]::GetTempPath()) ('relian-pdf-xchange-' + [guid]::NewGuid().ToString('n'))
             New-Item -ItemType Directory -Path $cache -Force | Out-Null
-            $installerPath = Join-Path $cache 'ProV11.x64.msi'
-            $downloaded = [int](Save-PdfXchangePayload -Url $InstallerUrl -Destination $installerPath -Sha256 $InstallerSha256 -Label 'installer' -CancelPath $CancelPath)
-            if ($downloaded -ne 0) {
-                return $downloaded
+            if ([string]::IsNullOrWhiteSpace($InstallerPath)) {
+                $msiPath = Join-Path $cache 'ProV11.x64.msi'
+                $downloaded = [int](Save-PdfXchangePayload -Url $InstallerUrl -Destination $msiPath -Sha256 $InstallerSha256 -Label 'installer' -CancelPath $CancelPath)
+                if ($downloaded -ne 0) {
+                    return $downloaded
+                }
+            } else {
+                if (-not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
+                    Add-PdfXchangeError -Message 'installer file not found'
+                    return 1
+                }
+                $stageDir = Join-Path ([System.IO.Path]::GetTempPath()) ('relian-pdf-xchange-msi-' + [guid]::NewGuid().ToString('n'))
+                try {
+                    New-PdfXchangeRestrictedDirectory -Path $stageDir
+                } catch {
+                    Add-PdfXchangeError -Message ('could not create the restricted installer folder: ' + $_.Exception.Message)
+                    return 1
+                }
+                $msiPath = Join-Path $stageDir 'ProV11.x64.msi'
+                Copy-Item -LiteralPath $InstallerPath -Destination $msiPath -Force
+                $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $msiPath).Hash.ToLowerInvariant()
+                if (-not $actual.Equals($InstallerSha256.Trim(), [System.StringComparison]::OrdinalIgnoreCase)) {
+                    Add-PdfXchangeError -Message 'hash mismatch for installer'
+                    return 1
+                }
             }
             if (Test-PdfXchangeCancelled -CancelPath $CancelPath) {
                 return 130
@@ -834,17 +930,16 @@ function Invoke-PdfXchangeAction {
             } else {
                 Write-PdfXchangeNote -Message 'Adobe Acrobat not found: msiexec uses the MSI association defaults'
             }
-            $result = & $script:InvokeMsiExec -Mode $plan.RunInstaller -InstallerPath $installerPath -ProductCode '' -Organization $organization -UserMail $userMail -KeepPdfDefault $keepPdfDefault
+            $result = & $script:InvokeMsiExec -Mode $plan.RunInstaller -InstallerPath $msiPath -ProductCode '' -Organization $organization -UserMail $userMail -KeepPdfDefault $keepPdfDefault
             if ($null -eq $result -or -not (Test-PdfXchangeMsiSucceeded -Code ([int]$result))) {
                 Add-PdfXchangeError -Message 'installer failed'
                 return 1
             }
             $keyDir = Join-Path ([System.IO.Path]::GetTempPath()) ('relian-pdf-xchange-key-' + [guid]::NewGuid().ToString('n'))
             try {
-                New-Item -ItemType Directory -Path $keyDir -Force | Out-Null
-                & $script:ProtectPdfXchangeKeyDirectory -Path $keyDir
+                New-PdfXchangeRestrictedDirectory -Path $keyDir
             } catch {
-                Add-PdfXchangeError -Message 'could not create the restricted licence folder'
+                Add-PdfXchangeError -Message ('could not create the restricted licence folder: ' + $_.Exception.Message)
                 return 1
             }
             $keyFile = Join-Path $keyDir 'Personal.xcvault'
@@ -903,6 +998,13 @@ function Invoke-PdfXchangeAction {
                 Add-PdfXchangeError -Message 'could not remove the licence folder'
             }
         }
+        if (-not [string]::IsNullOrWhiteSpace($stageDir) -and (Test-Path -LiteralPath $stageDir)) {
+            try {
+                Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction Stop
+            } catch {
+                Add-PdfXchangeError -Message 'could not remove the staged installer folder'
+            }
+        }
         if (-not [string]::IsNullOrWhiteSpace($cache)) {
             try {
                 if (Test-Path -LiteralPath $cache) {
@@ -917,7 +1019,7 @@ function Invoke-PdfXchangeAction {
 if ($env:RELIAN_DEPLOY_TEST -eq '1' -and $MyInvocation.InvocationName -eq '.') {
     return
 }
-if ($PSBoundParameters.ContainsKey('InstallerSha256') -and [string]::IsNullOrWhiteSpace($InstallerSha256)) {
+if ($PSBoundParameters.ContainsKey('InstallerSha256') -and [string]::IsNullOrWhiteSpace($InstallerSha256) -and -not $PSBoundParameters.ContainsKey('InstallerPath')) {
     exit 0
 }
 $pdfXchangeKeyFile = Pop-PdfXchangeEnvironmentSecret -Name 'PdfXchangeKeyFile'
@@ -929,7 +1031,15 @@ foreach ($name in @('DeploymentType', 'Action', 'PinVersion')) {
     }
 }
 try {
-    $pdfXchangeExit = [int](Invoke-PdfXchangeAction -DeploymentType $DeploymentType -Action $Action -PinVersion $PinVersion -InstallerUrl $InstallerUrl -InstallerSha256 $InstallerSha256 -CancelPath $CancelPath -MarkerRoot $MarkerRoot -KeyFileText $pdfXchangeKeyFile -KeyDataText $pdfXchangeKeyData -OrganizationText $env:PdfXchangeOrganization -UserMailText $env:PdfXchangeUserMail)
+    $pdfXchangeInstallerPath = ''
+    if ($PSBoundParameters.ContainsKey('InstallerPath')) {
+        $pdfXchangeInstallerPath = Resolve-PdfXchangeInstallerPath -Path $InstallerPath -Base $PSScriptRoot
+        if ($null -eq $pdfXchangeInstallerPath) {
+            [Console]::Error.WriteLine('InstallerPath must be a file name relative to the script, or a full drive or UNC path')
+            exit 1
+        }
+    }
+    $pdfXchangeExit = [int](Invoke-PdfXchangeAction -DeploymentType $DeploymentType -Action $Action -PinVersion $PinVersion -InstallerUrl $InstallerUrl -InstallerSha256 $InstallerSha256 -CancelPath $CancelPath -MarkerRoot $MarkerRoot -InstallerPath $pdfXchangeInstallerPath -KeyFileText $pdfXchangeKeyFile -KeyDataText $pdfXchangeKeyData -OrganizationText $env:PdfXchangeOrganization -UserMailText $env:PdfXchangeUserMail)
     exit $pdfXchangeExit
 } catch {
     $detail = [string]$_.Exception.Message
