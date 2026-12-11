@@ -702,6 +702,7 @@ function Invoke-BhCollectLocked([string]$Root, [string]$UsersRoot) {
             $complete = $visits.Count -lt $script:BhMaxRowsPerProfile
             $upn = if ($visits.Count) { Get-BhUpn $p.UserDir } else { '' }
             foreach ($v in $visits) {
+                if ($v.Url -notmatch '^(https?|file):') { $mark = $v.Time; $markId = $v.Id; continue }
                 $line = Format-BhLine $v $upn
                 $bytes = $enc.GetByteCount($line) + 1
                 if ($runBytes -gt 0 -and $runBytes + $bytes -gt $script:BhRunBytes) { $full = $true; break }

@@ -973,8 +973,23 @@ function Get-WgcPublicKey {
     }
     return [string](& $script:InvokeWg -Arguments @('pubkey') -StdIn $PrivateKey)
 }
+$script:StaleHandshakeSeconds = 600
+function Test-WgcTunnelStale {
+    param($Report, [string]$Keepalive, [string]$TunnelName)
+    $age = $Report.handshakeAge
+    if ($Report.service -cne 'Running' -or $Report.onOfficeLan -isnot [bool] -or $Report.onOfficeLan -or $null -eq $age -or
+        $Keepalive -cnotmatch '^\d{1,5}$' -or [int]$Keepalive -lt 1 -or [int]$Keepalive -gt 120) {
+        return [pscustomobject]@{ Age = $age; Stale = $false }
+    }
+    for ($i = 0; $i -lt 6 -and $null -ne $age -and $age -gt $script:StaleHandshakeSeconds; $i++) {
+        [void](& $script:RetryDelay -Seconds 10)
+        $age = & $script:GetLatestHandshake -TunnelName $TunnelName
+        if ($null -ne $age) { $age = [int64]$age }
+    }
+    return [pscustomobject]@{ Age = $age; Stale = ($null -ne $age -and $age -gt $script:StaleHandshakeSeconds) }
+}
 function Get-WgcReportExitCode {
-    param($Report, $Entry, [string]$SelectedFp = '', [bool]$NrptDrift = $false)
+    param($Report, $Entry, [string]$SelectedFp = '', [bool]$NrptDrift = $false, [bool]$Stale = $false)
     if (@('revoked', 'rotate') -ccontains $Report.mapState) {
         return 1
     }
@@ -990,7 +1005,7 @@ function Get-WgcReportExitCode {
     if (@($Report.legacyTunnels).Count -gt 0 -and $null -ne $Report.handshakeAge -and $Report.handshakeAge -lt 180) {
         return 1
     }
-    if (($SelectedFp -ne '' -and $Report.settingsFp -cne $SelectedFp) -or $NrptDrift) {
+    if (($SelectedFp -ne '' -and $Report.settingsFp -cne $SelectedFp) -or $NrptDrift -or $Stale) {
         return 1
     }
     return 0
@@ -1010,6 +1025,7 @@ function Invoke-WgcReport {
     $entry = $null
     $live = $null
     $nrptDrift = $false
+    $stale = $false
     try {
         $folder = Get-WgcConfigRoot
         $report.wgVersion = Limit-WgcText -Text ([string](& $script:GetInstalledVersion)) -Max 32
@@ -1052,6 +1068,12 @@ function Invoke-WgcReport {
             $plan = Get-WgcNrptPlan -Existing @(& $script:GetNrptRules) -Namespaces @(ConvertTo-WgcList -Text $live.Selected.Live.NrptNamespaces) -Servers @(ConvertTo-WgcList -Text $live.Selected.Live.NrptServers) -Tag ($script:NrptTagPrefix + $Settings.TunnelName)
             $nrptDrift = (@($plan.Remove).Count + @($plan.Add).Count) -gt 0
         }
+        if ($entry.State -ceq 'active') {
+            $check = Test-WgcTunnelStale -Report $report -Keepalive ([string]$Settings.PersistentKeepalive) -TunnelName $Settings.TunnelName
+            $report.handshakeAge = $check.Age
+            $stale = $check.Stale
+            if ($stale) { Write-WgcError "stale tunnel: no handshake for over $($script:StaleHandshakeSeconds) s off the office LAN" }
+        }
         $report.settingsFp = $live.Current.Fp
         if ($null -ne $live.Good) { $report.settingsGood = [ordered]@{ fp = $live.Good.Fp; serial = $live.Good.Serial } }
         if ($null -ne $live.Map) { $report.settingsWant = $live.Map.Fp }
@@ -1062,7 +1084,7 @@ function Invoke-WgcReport {
     }
     $report.errors = @($script:WgcErrors | Select-Object -First 4 | ForEach-Object { Limit-WgcText -Text $_ -Max 120 })
     $selectedFp = if ($null -ne $live) { $live.Selected.Fp } else { '' }
-    return [pscustomobject]@{ ExitCode = (Get-WgcReportExitCode -Report $report -Entry $entry -SelectedFp $selectedFp -NrptDrift $nrptDrift); Report = $report }
+    return [pscustomobject]@{ ExitCode = (Get-WgcReportExitCode -Report $report -Entry $entry -SelectedFp $selectedFp -NrptDrift $nrptDrift -Stale $stale); Report = $report }
 }
 function Find-WgcPackageFile {
     param([string]$Name)
