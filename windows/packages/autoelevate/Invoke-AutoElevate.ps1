@@ -3,7 +3,7 @@ param(
     [string]$DeploymentType,
     [string]$Action,
     [string]$PinVersion,
-    [string]$InstallerUrl = 'https://autoelevate-installers.s3.us-east-2.amazonaws.com/current/AESetup.msi',
+    [string]$InstallerUrl = 'https://autoelevate-installers-production.s3.us-east-1.amazonaws.com/versions/windows-agent/production-stable/AESetup-2.11.1959.msi',
     [string]$InstallerSha256 = '391e21349bdd0053067b7c6528b872ce4f4db522e48f3c546291dce40f596bfa',
     [string]$CancelPath = '',
     [string]$MarkerRoot = '',

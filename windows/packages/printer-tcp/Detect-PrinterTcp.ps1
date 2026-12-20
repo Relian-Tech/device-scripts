@@ -41,6 +41,9 @@ function Get-RelianPrinterTcpDriverName {
     if ($ModelId -ceq 'XeroxGlobalPcl6') {
         return 'Xerox Global Print Driver PCL6'
     }
+    if ($ModelId -ceq 'BrotherMfcL2750Dw') {
+        return 'Brother MFC-L2750DW series'
+    }
     return ''
 }
 function Get-RelianPrinterTcpPortHost {

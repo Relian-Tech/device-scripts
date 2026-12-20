@@ -77,6 +77,18 @@ $GpbDefinitionJson = @'
   ]
  },
  {
+  "id": "ntlm-audit",
+  "gpoName": "Relian - NTLM audit",
+  "description": "Audit only: logs incoming NTLM sign-ins to Microsoft-Windows-NTLM/Operational (events 8002 to 8004) and blocks nothing. Sets Audit Incoming NTLM Traffic and Audit NTLM authentication in this domain; neither has a deny state. Outgoing NTLM (event 8001) is not audited. Link to the Domain Controllers OU and to the OU that holds the file servers. Record each target's two values before linking. Undo: Uninstall. The two values stay on each target after the GPO is gone: delete a value only where it still holds the audit value (AuditReceivingNTLMTraffic 2, AuditNTLMInDomain 7) and was absent before the link; where it held another value before, set that value back; leave it where another GPO sets it.",
+  "allowDefaultPolicy": false,
+  "registry": [],
+  "security": [
+   {"cis": "2.3.11.11", "section": "Registry Values", "key": "MACHINE\\System\\CurrentControlSet\\Control\\Lsa\\MSV1_0\\AuditReceivingNTLMTraffic", "value": "4,2"},
+   {"cis": "2.3.11.12", "section": "Registry Values", "key": "MACHINE\\System\\CurrentControlSet\\Services\\Netlogon\\Parameters\\AuditNTLMInDomain", "value": "4,7"}
+  ],
+  "audit": []
+ },
+ {
   "id": "comet-vss-provider-qemu",
   "gpoName": "Relian - Comet VSS provider (QEMU guests)",
   "description": "Keeps COMET_FORCE_VSS_PROVIDER=system in Comet Backup's AppEnvironmentExtra on QEMU/Proxmox Windows servers, keeping every other line. Runs the comet-vss-provider package at boot and hourly; it restarts Comet only after a change and only when no backup job runs.",

@@ -11,7 +11,8 @@ param(
     [string]$PrinterColor = '',
     [string]$PrinterDuplex = '',
     [string]$PrinterTray = '',
-    [switch]$AdoptQueue
+    [switch]$AdoptQueue,
+    [string]$DriverPath = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -72,6 +73,20 @@ $script:PrinterTcpModels = @(
         Stage        = 'Zip'
         Referer      = ''
         OuterSubject = ''
+    }
+    [pscustomobject]@{
+        Id           = 'BrotherMfcL2750Dw'
+        DriverName   = 'Brother MFC-L2750DW series'
+        SourceUrl    = 'https://catalog.s.download.windowsupdate.com/d/msdownload/update/driver/drvs/2023/05/707bf836-3c18-4f45-8c58-5666756f6434_f6fd92debb716a021cf70e0d3aa832bb3a218cc2.cab'
+        File         = '707bf836-3c18-4f45-8c58-5666756f6434_f6fd92debb716a021cf70e0d3aa832bb3a218cc2.cab'
+        Sha256       = 'd46b0b375bdace0b4ed332db6929868495830f076dbcaa59eac013460cbf4775'
+        Size         = [int64]19639659
+        Version      = '1.9.0.0'
+        Inf          = 'BRPRM17A.INF'
+        Catalog      = 'BRPRM17A.CAT'
+        Stage        = 'Cab'
+        Referer      = ''
+        OuterSubject = 'Microsoft'
     }
 )
 function Get-PrinterTcpModels {
@@ -2066,12 +2081,25 @@ function Invoke-PrinterTcpEnsureDriver {
     param(
         $Model,
         [string]$Cache,
-        [string]$CancelPath
+        [string]$CancelPath,
+        [string]$DriverPath = ''
     )
     $destination = Join-Path $Cache ([string]$Model.File)
-    $saved = [int](Save-PrinterTcpPayload -Url ([string]$Model.SourceUrl) -Destination $destination -Sha256 ([string]$Model.Sha256) -Label ([string]$Model.Id) -CancelPath $CancelPath -Referer ([string]$Model.Referer))
-    if ($saved -ne 0) {
-        return $saved
+    if ([string]::IsNullOrEmpty($DriverPath)) {
+        $saved = [int](Save-PrinterTcpPayload -Url ([string]$Model.SourceUrl) -Destination $destination -Sha256 ([string]$Model.Sha256) -Label ([string]$Model.Id) -CancelPath $CancelPath -Referer ([string]$Model.Referer))
+        if ($saved -ne 0) {
+            return $saved
+        }
+    } else {
+        if (-not (Test-Path -LiteralPath $DriverPath -PathType Leaf)) {
+            Add-PrinterTcpError -Message "driver file missing for $($Model.Id)"
+            return 1
+        }
+        Copy-Item -LiteralPath $DriverPath -Destination $destination -Force
+        if (-not (Get-PrinterTcpFileSha256 -Path $destination).Equals(([string]$Model.Sha256).Trim(), [System.StringComparison]::OrdinalIgnoreCase)) {
+            Add-PrinterTcpError -Message "hash mismatch for $($Model.Id)"
+            return 1
+        }
     }
     if (Test-PrinterTcpCancelled -CancelPath $CancelPath) {
         return 130
@@ -2189,7 +2217,8 @@ function Invoke-PrinterTcpAction {
         [string]$PrinterColor = '',
         [string]$PrinterDuplex = '',
         [string]$PrinterTray = '',
-        [bool]$AdoptQueue = $false
+        [bool]$AdoptQueue = $false,
+        [string]$DriverPath = ''
     )
     $validation = [int](Get-PrinterTcpValidationCode -Action $Action -PinVersion $PinVersion -PrinterName $PrinterName -PrinterAddress $PrinterAddress -PrinterModel $PrinterModel -SourceUrl '' -PrinterColor $PrinterColor -PrinterDuplex $PrinterDuplex -PrinterTray $PrinterTray)
     if ($validation -ge 0) {
@@ -2253,7 +2282,7 @@ function Invoke-PrinterTcpAction {
         if ($plan.EnsureDriver) {
             $cache = Join-Path ([System.IO.Path]::GetTempPath()) ('relian-printer-tcp-' + [guid]::NewGuid().ToString('n'))
             New-Item -ItemType Directory -Path $cache -Force | Out-Null
-            $ensured = [int](Invoke-PrinterTcpEnsureDriver -Model $model -Cache $cache -CancelPath $CancelPath)
+            $ensured = [int](Invoke-PrinterTcpEnsureDriver -Model $model -Cache $cache -CancelPath $CancelPath -DriverPath $DriverPath)
             if ($ensured -ne 0) {
                 return $ensured
             }
@@ -2337,8 +2366,15 @@ foreach ($name in @('DeploymentType', 'Action', 'PinVersion')) {
         exit 1
     }
 }
+if ($PSBoundParameters.ContainsKey('DriverPath') -and [string]::IsNullOrWhiteSpace($DriverPath)) {
+    [Console]::Error.WriteLine('DriverPath is empty')
+    exit 1
+}
 try {
-    $printerTcpExit = [int](Invoke-PrinterTcpAction -DeploymentType $DeploymentType -Action $Action -PinVersion $PinVersion -CancelPath $CancelPath -MarkerRoot $MarkerRoot -PrinterName $PrinterName -PrinterAddress $PrinterAddress -PrinterModel $PrinterModel -PrinterColor $PrinterColor -PrinterDuplex $PrinterDuplex -PrinterTray $PrinterTray -AdoptQueue ([bool]$AdoptQueue))
+    if (-not [string]::IsNullOrWhiteSpace($DriverPath) -and -not [System.IO.Path]::IsPathRooted($DriverPath)) {
+        $DriverPath = Join-Path $PSScriptRoot $DriverPath
+    }
+    $printerTcpExit = [int](Invoke-PrinterTcpAction -DeploymentType $DeploymentType -Action $Action -PinVersion $PinVersion -CancelPath $CancelPath -MarkerRoot $MarkerRoot -PrinterName $PrinterName -PrinterAddress $PrinterAddress -PrinterModel $PrinterModel -PrinterColor $PrinterColor -PrinterDuplex $PrinterDuplex -PrinterTray $PrinterTray -AdoptQueue ([bool]$AdoptQueue) -DriverPath $DriverPath)
     exit $printerTcpExit
 } catch {
     $detail = [string]$_.Exception.Message
