@@ -514,6 +514,23 @@ function Test-PrinterTcpPortExists {
     }
     return $false
 }
+function Test-PrinterTcpRawPortTo {
+    param($Ports, [string]$PortName, [string]$Address)
+    foreach ($port in @($Ports)) {
+        if ($null -eq $port) {
+            continue
+        }
+        $name = [string](Get-PrinterTcpField -Object $port -Names @('Name', 'name'))
+        if (-not [string]::Equals($name, $PortName, [System.StringComparison]::OrdinalIgnoreCase)) {
+            continue
+        }
+        $hostAddress = ([string](Get-PrinterTcpField -Object $port -Names @('HostAddress', 'hostAddress', 'PrinterHostAddress'))).Trim()
+        return [string]::Equals($hostAddress, $Address, [System.StringComparison]::Ordinal) -and
+            [string](Get-PrinterTcpField -Object $port -Names @('PortNumber')) -ceq '9100' -and
+            [string](Get-PrinterTcpField -Object $port -Names @('Protocol')) -ceq '1'
+    }
+    return $false
+}
 function Test-PrinterTcpPortUsedByOther {
     param($ExistingPrinters, [string]$PrinterName, [string]$PortName)
     foreach ($printer in @($ExistingPrinters)) {
@@ -628,7 +645,8 @@ function Get-PrinterTcpPlan {
     }
     $printer = Get-PrinterTcpListedPrinter -ExistingPrinters $ExistingPrinters -Name $PrinterName
     if ($null -ne $printer -and $null -eq $entry) {
-        if (-not $AdoptQueue -or -not [string]::Equals((Get-PrinterTcpLiveHost -Printer $printer), $PrinterAddress, [System.StringComparison]::Ordinal)) {
+        $adoptPort = [string](Get-PrinterTcpField -Object $printer -Names @('PortName', 'portName'))
+        if (-not $AdoptQueue -or -not (Test-PrinterTcpRawPortTo -Ports $ExistingPorts -PortName $adoptPort -Address $PrinterAddress)) {
             return New-PrinterTcpPlan -ExitCode 1
         }
     }
@@ -641,10 +659,18 @@ function Get-PrinterTcpPlan {
         $ensure = $true
     }
     $createPort = -not (Test-PrinterTcpPortExists -Ports $ExistingPorts -PortName $portName)
-    if (-not $createPort) {
-        $existingHost = (Get-PrinterTcpPortHost -Ports $ExistingPorts -PortName $portName).Trim()
-        if (-not [string]::IsNullOrWhiteSpace($existingHost) -and
-            -not [string]::Equals($existingHost, $PrinterAddress, [System.StringComparison]::Ordinal)) {
+    if (-not $createPort -and -not (Test-PrinterTcpRawPortTo -Ports $ExistingPorts -PortName $portName -Address $PrinterAddress)) {
+        return New-PrinterTcpPlan -ExitCode 1
+    }
+    $onPortAlready = ($null -ne $printer) -and [string]::Equals([string](Get-PrinterTcpField -Object $printer -Names @('PortName', 'portName')), $portName, [System.StringComparison]::OrdinalIgnoreCase)
+    if (-not $createPort -and -not $onPortAlready) {
+        $snmp = ''
+        foreach ($port in @($ExistingPorts)) {
+            if ($null -ne $port -and [string]::Equals([string](Get-PrinterTcpField -Object $port -Names @('Name', 'name')), $portName, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $snmp = [string](Get-PrinterTcpField -Object $port -Names @('SNMPEnabled'))
+            }
+        }
+        if ($snmp -cne 'False') {
             return New-PrinterTcpPlan -ExitCode 1
         }
     }
@@ -901,36 +927,33 @@ function Read-PrinterTcpMarkerPrinters {
     try {
         $text = [System.IO.File]::ReadAllText($path)
         if ([string]::IsNullOrWhiteSpace($text)) {
-            return $empty
+            return [pscustomobject]@{ Ok = $false; Printers = @() }
         }
         $parsed = $text | ConvertFrom-Json
-        $raw = $null
-        if ($null -ne $parsed -and @($parsed.PSObject.Properties.Name) -contains 'printers') {
-            $raw = $parsed.printers
+        if ($null -eq $parsed -or @($parsed.PSObject.Properties.Name) -notcontains 'printers' -or $null -eq $parsed.printers) {
+            return [pscustomobject]@{ Ok = $false; Printers = @() }
         }
         $clean = [System.Collections.Generic.List[object]]::new()
-        if ($null -ne $raw) {
-            foreach ($item in @($raw)) {
-                if ($null -eq $item) {
-                    continue
-                }
-                $clean.Add($item)
+        foreach ($item in @($parsed.printers)) {
+            if ($item -isnot [System.Management.Automation.PSCustomObject] -or
+                [string]::IsNullOrWhiteSpace([string](Get-PrinterTcpField -Object $item -Names @('name')))) {
+                return [pscustomobject]@{ Ok = $false; Printers = @() }
             }
+            $clean.Add($item)
+        }
+        if ($clean.Count -gt 0 -and -not [string]::Equals($text, (ConvertTo-PrinterTcpMarkerJson -Printers $clean.ToArray()), [System.StringComparison]::Ordinal)) {
+            return [pscustomobject]@{ Ok = $false; Printers = @() }
+        }
+        if ($clean.Count -eq 0) {
+            return [pscustomobject]@{ Ok = $false; Printers = @() }
         }
         return [pscustomobject]@{ Ok = $true; Printers = $clean.ToArray() }
     } catch {
         return [pscustomobject]@{ Ok = $false; Printers = @() }
     }
 }
-function Write-PrinterTcpMarkerPrinters {
-    param(
-        [string]$Root,
-        $Printers
-    )
-    if (-not (Test-Path -LiteralPath $Root)) {
-        New-Item -ItemType Directory -Path $Root -Force | Out-Null
-    }
-    $path = Get-PrinterTcpMarkerPath -Root $Root
+function ConvertTo-PrinterTcpMarkerJson {
+    param($Printers)
     $items = [System.Collections.Generic.List[string]]::new()
     foreach ($printer in @($Printers)) {
         if ($null -eq $printer) {
@@ -942,14 +965,40 @@ function Write-PrinterTcpMarkerPrinters {
         $items.Add(('{"name":"' + $name + '","address":"' + $address + '","model":"' + $modelId + '"}'))
     }
     if ($items.Count -eq 0) {
+        return ''
+    }
+    return '{"printers":[' + ($items -join ',') + ']}'
+}
+function Write-PrinterTcpMarkerPrinters {
+    param(
+        [string]$Root,
+        $Printers
+    )
+    if (-not (Test-Path -LiteralPath $Root)) {
+        New-Item -ItemType Directory -Path $Root -Force | Out-Null
+    }
+    $path = Get-PrinterTcpMarkerPath -Root $Root
+    $json = ConvertTo-PrinterTcpMarkerJson -Printers $Printers
+    if ([string]::IsNullOrEmpty($json)) {
         if (Test-Path -LiteralPath $path) {
             Remove-Item -LiteralPath $path -Force
         }
         return
     }
-    $json = '{"printers":[' + ($items -join ',') + ']}'
     $utf8 = [System.Text.UTF8Encoding]::new($false)
-    [System.IO.File]::WriteAllText($path, $json, $utf8)
+    $tmp = $path + '.' + $PID + '.tmp'
+    try {
+        [System.IO.File]::WriteAllText($tmp, $json, $utf8)
+        if (Test-Path -LiteralPath $path) {
+            [System.IO.File]::Replace($tmp, $path, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($tmp, $path)
+        }
+    } finally {
+        if (Test-Path -LiteralPath $tmp -PathType Leaf) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 function Write-PrinterTcpMarkerName {
     param(
@@ -1566,6 +1615,9 @@ $script:GetPrinterPorts = {
         $list.Add([pscustomobject]@{
                 Name        = [string]$port.Name
                 HostAddress = $hostAddress
+                PortNumber  = [string](Get-PrinterTcpField -Object $port -Names @('PortNumber'))
+                Protocol    = [string](Get-PrinterTcpField -Object $port -Names @('Protocol'))
+                SNMPEnabled = [string](Get-PrinterTcpField -Object $port -Names @('SNMPEnabled'))
             })
     }
     return ,$list.ToArray()
@@ -1836,6 +1888,48 @@ namespace Relian {
             }
         }
 
+        // The queue's own default DEVMODE (PRINTER_INFO_2.pDevMode), as the spooler holds it, private driver data included.
+        public static byte[] ReadPrinterDevMode(string printerName) {
+            PRINTER_DEFAULTS defs = new PRINTER_DEFAULTS { DesiredAccess = PRINTER_ALL_ACCESS };
+            IntPtr hPrinter;
+            if (!OpenPrinter(printerName, out hPrinter, ref defs)) {
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "OpenPrinterW failed");
+            }
+            IntPtr pInfo2 = IntPtr.Zero;
+            try {
+                int needed = 0;
+                GetPrinter(hPrinter, 2, IntPtr.Zero, 0, out needed);
+                if (needed <= 0) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "GetPrinterW level 2 size failed");
+                }
+                pInfo2 = Marshal.AllocHGlobal(needed);
+                if (!GetPrinter(hPrinter, 2, pInfo2, needed, out needed)) {
+                    throw new Win32Exception(Marshal.GetLastWin32Error(), "GetPrinterW level 2 failed");
+                }
+                PRINTER_INFO_2 info2 = (PRINTER_INFO_2)Marshal.PtrToStructure(pInfo2, typeof(PRINTER_INFO_2));
+                if (info2.pDevMode == IntPtr.Zero) {
+                    throw new InvalidOperationException("the printer has no default DEVMODE");
+                }
+                // The DEVMODE lies inside the GetPrinter buffer; read nothing outside it. dmSize is at byte 68, dmDriverExtra at 70.
+                long offset = info2.pDevMode.ToInt64() - pInfo2.ToInt64();
+                if (offset < 0 || offset + 72 > needed) {
+                    throw new InvalidOperationException("the printer's DEVMODE is outside the GetPrinter buffer");
+                }
+                int size = (ushort)Marshal.ReadInt16(info2.pDevMode, 68) + (ushort)Marshal.ReadInt16(info2.pDevMode, 70);
+                if (size < 96 || offset + size > needed) {
+                    throw new InvalidOperationException("the printer's DEVMODE size is not valid");
+                }
+                byte[] bytes = new byte[size];
+                Marshal.Copy(info2.pDevMode, bytes, 0, size);
+                return bytes;
+            } finally {
+                if (pInfo2 != IntPtr.Zero) {
+                    Marshal.FreeHGlobal(pInfo2);
+                }
+                ClosePrinter(hPrinter);
+            }
+        }
+
         public static byte[] ReadDevMode(string printerName) {
             PRINTER_DEFAULTS defs = new PRINTER_DEFAULTS { DesiredAccess = PRINTER_ALL_ACCESS };
             IntPtr hPrinter;
@@ -1980,6 +2074,22 @@ $script:SetPrinterDefaults = {
     $devModeBytes = [Relian.PrinterTcpWinSpool]::ReadDevMode([string]$Name)
     Set-PrinterTcpDevModeBytes -Bytes $devModeBytes -Spec $spec -SourceId $sourceId
     [Relian.PrinterTcpWinSpool]::WriteDevMode([string]$Name, $devModeBytes)
+}
+$script:GetPrinterDevMode = {
+    param($Name)
+    if ($env:RELIAN_DEPLOY_TEST -eq '1') {
+        throw 'refusing to read printer defaults while a test is running'
+    }
+    Initialize-PrinterTcpWinSpool
+    return ,[Relian.PrinterTcpWinSpool]::ReadPrinterDevMode([string]$Name)
+}
+$script:SetPrinterDevMode = {
+    param($Name, $Bytes)
+    if ($env:RELIAN_DEPLOY_TEST -eq '1') {
+        throw 'refusing to write printer defaults while a test is running'
+    }
+    Initialize-PrinterTcpWinSpool
+    [Relian.PrinterTcpWinSpool]::WriteDevMode([string]$Name, [byte[]]$Bytes)
 }
 $script:RemovePrinter = {
     param($Name)
@@ -2204,7 +2314,73 @@ function ConvertTo-PrinterTcpPlanPrinters {
     }
     return ,$list.ToArray()
 }
+$script:PrinterTcpLockWaitSeconds = 300
+function Open-PrinterTcpMarkerLock {
+    param([string]$Root)
+    if (-not (Test-Path -LiteralPath $Root)) {
+        New-Item -ItemType Directory -Path $Root -Force | Out-Null
+    }
+    $path = Join-Path $Root 'marker.lock'
+    $deadline = [DateTime]::UtcNow.AddSeconds([int]$script:PrinterTcpLockWaitSeconds)
+    while ($true) {
+        try {
+            return [System.IO.File]::Open($path, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+        } catch [System.IO.IOException] {
+            $ex = $_.Exception
+            while ($ex -isnot [System.IO.IOException] -and $null -ne $ex.InnerException) {
+                $ex = $ex.InnerException
+            }
+            $code = $ex.HResult
+            if ($code -ne -2147024864 -and $code -ne -2147024863 -and $code -ne 11) {
+                throw
+            }
+            if ([DateTime]::UtcNow -ge $deadline) {
+                return $null
+            }
+            Start-Sleep -Milliseconds 500
+        }
+    }
+}
 function Invoke-PrinterTcpAction {
+    param(
+        [string]$DeploymentType,
+        [string]$Action,
+        [string]$PinVersion,
+        [string]$CancelPath,
+        [string]$MarkerRoot,
+        [string]$PrinterName,
+        [string]$PrinterAddress,
+        [string]$PrinterModel,
+        [string]$PrinterColor = '',
+        [string]$PrinterDuplex = '',
+        [string]$PrinterTray = '',
+        [bool]$AdoptQueue = $false,
+        [string]$DriverPath = ''
+    )
+    $pass = @{}
+    foreach ($key in $PSBoundParameters.Keys) {
+        $pass[$key] = $PSBoundParameters[$key]
+    }
+    $validation = [int](Get-PrinterTcpValidationCode -Action $Action -PinVersion $PinVersion -PrinterName $PrinterName -PrinterAddress $PrinterAddress -PrinterModel $PrinterModel -SourceUrl '' -PrinterColor $PrinterColor -PrinterDuplex $PrinterDuplex -PrinterTray $PrinterTray)
+    if ($validation -ge 0) {
+        return [int](Invoke-PrinterTcpActionLocked @pass)
+    }
+    if ([string]::IsNullOrWhiteSpace($MarkerRoot)) {
+        $MarkerRoot = Get-PrinterTcpDefaultMarkerRoot
+    }
+    $pass['MarkerRoot'] = $MarkerRoot
+    $lock = Open-PrinterTcpMarkerLock -Root $MarkerRoot
+    if ($null -eq $lock) {
+        Add-PrinterTcpError -Message 'another printer-tcp run holds the marker'
+        return 1
+    }
+    try {
+        return [int](Invoke-PrinterTcpActionLocked @pass)
+    } finally {
+        $lock.Dispose()
+    }
+}
+function Invoke-PrinterTcpActionLocked {
     param(
         [string]$DeploymentType,
         [string]$Action,
@@ -2277,8 +2453,13 @@ function Invoke-PrinterTcpAction {
     $attemptedUpdate = $false
     $createdQueue = $false
     $createdPort = $false
+    $savedDevMode = $null
+    $attemptedDefaults = $false
     $portSettings = Get-PrinterTcpPortSettings -Address $PrinterAddress
     try {
+        if (($plan.ConfigureDefaults -or $plan.UpdateQueue) -and -not $plan.CreateQueue) {
+            $savedDevMode = & $script:GetPrinterDevMode -Name $PrinterName
+        }
         if ($plan.EnsureDriver) {
             $cache = Join-Path ([System.IO.Path]::GetTempPath()) ('relian-printer-tcp-' + [guid]::NewGuid().ToString('n'))
             New-Item -ItemType Directory -Path $cache -Force | Out-Null
@@ -2303,6 +2484,7 @@ function Invoke-PrinterTcpAction {
             $createdQueue = $true
         }
         if ($plan.ConfigureDefaults) {
+            $attemptedDefaults = $true
             [void](& $script:SetPrinterDefaults -Name $PrinterName -Color $PrinterColor -Duplex $PrinterDuplex -Tray $PrinterTray -Model $PrinterModel)
         }
         if ($plan.RemovePort) {
@@ -2322,11 +2504,20 @@ function Invoke-PrinterTcpAction {
                 Add-PrinterTcpError -Message "could not remove printer $PrinterName"
             }
         }
+        $driverBack = $true
         if ($attemptedUpdate) {
             try {
                 [void](& $script:SetPrinter -Name $PrinterName -DriverName ([string]$plan.PreviousDriver) -PortName ([string]$plan.PreviousPort))
             } catch {
+                $driverBack = $false
                 Add-PrinterTcpError -Message "could not restore printer $PrinterName"
+            }
+        }
+        if ($null -ne $savedDevMode -and ($attemptedUpdate -or $attemptedDefaults) -and $driverBack) {
+            try {
+                [void](& $script:SetPrinterDevMode -Name $PrinterName -Bytes $savedDevMode)
+            } catch {
+                Add-PrinterTcpError -Message "could not restore the defaults of printer $PrinterName"
             }
         }
         if ($createdPort) {
