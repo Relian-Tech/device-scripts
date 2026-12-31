@@ -791,14 +791,14 @@ function Test-SmHistoricalUpgrade {
   foreach($n in $Values.Keys) {
    switch -Exact ($n) {
     {$_ -in @('SetupHostResult','SetupHostError','SetupPhase')} { if($Values[$n] -isnot [ValueType] -or [string]$Values[$n] -cne '0') { return $false } }
-    'DownlevelBuildNumber' { if([string]$Values[$n] -notmatch '^\d{5,6}$') { return $false } }
+    'DownlevelBuildNumber' { if([string]$Values[$n] -notmatch '^\d{4,6}$') { return $false } }
     'InstallScenario' { if($Values[$n] -isnot [ValueType] -or [string]$Values[$n] -notmatch '^\d{1,10}$') { return $false } }
     'DownlevelProductName' { if($Values[$n] -isnot [string] -or $Values[$n].Length -gt 256) { return $false } }
     default { return $false }
    }
   }
   if(-not @($PriorBuilds).Count) { return $false }
-  foreach($p in $PriorBuilds) { if([string]$p -notmatch '^\d{5,6}$' -or [int]$p -lt 10240 -or [int]$p -ge $CurrentBuild) { return $false } }
+  foreach($p in $PriorBuilds) { if([string]$p -notmatch '^\d{4,6}$' -or [int]$p -ge $CurrentBuild) { return $false } }
   if($MarkerAbsent) {
    $matching=@($SourceEntries | Where-Object { [string]$_.CurrentBuild -eq [string]$Values.DownlevelBuildNumber })
    if(-not $matching.Count) { return $false }
